@@ -1,0 +1,40 @@
+# CMake build trees and generated build metadata
+/build/
+/cmake-build-*/
+/CMakeFiles/
+/CMakeCache.txt
+/cmake_install.cmake
+/CTestTestfile.cmake
+/Makefile
+/compile_commands.json
+
+# Compiled objects and libraries
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+
+# Generated analysis output
+/results/*.csv
+
+# Coverage and profiling data
+*.gcda
+*.gcno
+*.profraw
+*.profdata
+*.prof
+
+# Editor and operating-system files
+*~
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Crash dumps
+/core
+/core.*
