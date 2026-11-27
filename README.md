@@ -86,11 +86,12 @@ cmake --build build --target pipe_transient_state_recovery --parallel
 ./build/pipe_transient_state_recovery
 ```
 
-The smoke test defaults to a 20-cell mesh; run
-`./build/pipe_transient_state_recovery --cells 100` to use the standard
-100-cell grid. Both retain the 100 km pipe geometry and simulate 7200 seconds
-with a fixed, nonuniform time grid. Newton corrects the steady profile, which
-is then simulated under unchanged inlet-pressure and outlet-flow boundaries.
+The smoke test defaults to the standard 100-cell mesh; pass `--cells N` for a
+smaller quick check. It retains the 100 km pipe geometry and simulates 7200
+seconds. ASDoLE's adaptive step-size controller chooses accepted time steps
+from the step-doubling error estimate, with a 60-second maximum step. Newton
+corrects the steady profile, which is then simulated under unchanged
+inlet-pressure and outlet-flow boundaries.
 The estimator starts at that same Newton state. This is deliberately the
 zero-residual sanity case: its observations match exactly, its adjoint
 objective gradient should vanish, and optimization should stop before a
@@ -100,9 +101,9 @@ The objective uses outlet pressure and inlet mass flow, with equal weight per
 record and separate pressure/flow scales. Inlet pressure and outlet mass flow
 are prescribed boundary inputs, so they add no independent state information.
 The matrix-free observation sensitivity operator checks the discrete TLM and
-adjoint dot identity. This smoke test verifies the steady trajectory, exact
-fit, zero gradient, and immediate optimizer stopping; it does not test
-recovery from a perturbed initial state.
+adjoint dot identity using the accepted adaptive time grid. This smoke test
+verifies the steady trajectory, exact fit, zero gradient, and immediate
+optimizer stopping; it does not test recovery from a perturbed initial state.
 
 The transient recovery derivative path supports standard pure-methane
 Peng–Robinson and Colebrook friction, including the second-order actions used

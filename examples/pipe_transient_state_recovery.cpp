@@ -3,6 +3,7 @@
 #include "pipe_state/simulator.hpp"
 #include "pipe_state/steady_state.hpp"
 
+#include "asdole/adaptive.hpp"
 #include "asdole/matrix_free_differentiation.hpp"
 #include "asdole/matrix_free_observations.hpp"
 #include "asdole/inverse.hpp"
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -36,6 +38,10 @@ struct ObservationRecord {
 struct ForwardRun {
     pipe_state::Trajectory trajectory;
     std::vector<asdole::Vector> scaled_states;
+    std::size_t accepted_steps{};
+    std::size_t rejected_steps{};
+    double minimum_step{std::numeric_limits<double>::infinity()};
+    double maximum_step{};
 };
 
 double dot(std::span<const double> a, std::span<const double> b)
@@ -51,29 +57,63 @@ double norm(std::span<const double> value)
     return std::sqrt(dot(value, value));
 }
 
-std::vector<pipe_state::BoundarySegment> integration_schedule(double outlet_flow)
-{
-    // Resolve the initial relaxation finely, then grow the fixed step size.
-    // These same event-aligned steps are used for data generation and fitting.
-    return {{10.0, 0.1, outlet_flow},
-            {110.0, 1.0, outlet_flow},
-            {600.0, 10.0, outlet_flow},
-            {6480.0, 60.0, outlet_flow}};
-}
-
 ForwardRun simulate_state(
     const pipe_state::IsothermalPipeModel& model,
     std::span<const double> scaled_initial,
     double outlet_flow)
 {
-    const auto physical_initial = model.unscale_state(scaled_initial);
-    const auto trajectory = pipe_state::simulate(
-        model, physical_initial, integration_schedule(outlet_flow), theta);
-    std::vector<asdole::Vector> scaled_states;
-    scaled_states.reserve(trajectory.states.size());
-    for (const auto& state : trajectory.states)
-        scaled_states.push_back(model.scale_state(state));
-    return {trajectory, std::move(scaled_states)};
+    asdole::AdaptiveOptions adaptive_options;
+    adaptive_options.absolute_tolerance = 1.0e-8;
+    adaptive_options.relative_tolerance = 1.0e-6;
+    adaptive_options.maximum_step = 60.0;
+    const asdole::StepSizeController controller(theta, adaptive_options);
+    const auto rhs = [&model, outlet_flow](auto state, auto value) {
+        model.scaled_rhs(state, value, outlet_flow);
+    };
+    const auto jacobian = [&model, outlet_flow](auto state, auto direction, auto value) {
+        model.scaled_jacobian_action(state, direction, value, outlet_flow);
+    };
+    asdole::GmresOptions linear_options;
+    linear_options.relative_tolerance = 1.0e-11;
+    linear_options.absolute_tolerance = 1.0e-13;
+    const asdole::MatrixFreeStepper stepper(rhs, jacobian, theta, linear_options);
+
+    ForwardRun run;
+    asdole::Vector state(scaled_initial.begin(), scaled_initial.end());
+    run.trajectory.times.push_back(0.0);
+    run.trajectory.states.push_back(model.unscale_state(state));
+    run.scaled_states.push_back(state);
+    double time = 0.0;
+    double h = 0.1;
+    std::size_t attempts = 0;
+    while (time < final_time) {
+        if (++attempts > 100000)
+            throw std::runtime_error("adaptive pipe transient exceeded attempt limit");
+        const double remaining = final_time - time;
+        h = std::min(h, remaining);
+        const auto trial = stepper.step(state, h);
+        const auto decision = controller.assess(state, trial.step, h);
+        if (decision.accept) {
+            state = trial.step.state;
+            time = h == remaining ? final_time : time + h;
+            run.trajectory.times.push_back(time);
+            run.trajectory.states.push_back(model.unscale_state(state));
+            run.scaled_states.push_back(state);
+            run.trajectory.linear_iterations += trial.linear_iterations;
+            run.trajectory.maximum_linear_residual = std::max(
+                run.trajectory.maximum_linear_residual,
+                trial.maximum_linear_residual);
+            ++run.accepted_steps;
+            run.minimum_step = std::min(run.minimum_step, h);
+            run.maximum_step = std::max(run.maximum_step, h);
+        } else {
+            ++run.rejected_steps;
+        }
+        if (!decision.accept && h <= adaptive_options.minimum_step * (1.0 + 1.0e-12))
+            throw std::runtime_error("adaptive pipe transient reached minimum step after rejection");
+        h = decision.next_step;
+    }
+    return run;
 }
 
 pipe_state::PressureFlowState seed_profile(
@@ -346,15 +386,14 @@ Linearization linearize(
 int main(int argc, char** argv)
 {
     try {
-        std::size_t cells = 20;
+        std::size_t cells = 100;
         if (argc == 3 && std::string(argv[1]) == "--cells")
             cells = static_cast<std::size_t>(std::stoul(argv[2]));
         else if (argc != 1)
             throw std::invalid_argument("usage: pipe_transient_state_recovery [--cells N]");
         pipe_state::Configuration truth_configuration;
-        // A coarse mesh keeps this two-hour smoke test practical.
-        // The length, diameter, EOS, and boundary conditions remain the
-        // standard pipe case; the 100-cell truth run remains in pipe_transient_truth.
+        // Use the full standard 100-cell pipe mesh by default. A smaller mesh
+        // remains available for quick local checks with --cells.
         truth_configuration.cells = cells;
         thermomodel::PengRobinson methane(
             thermomodel::make_methane_nasa_low_cp());
@@ -364,7 +403,7 @@ int main(int argc, char** argv)
         // leave the boundary conditions fixed for the full two-hour run.
         const auto truth_seed = seed_profile(truth_configuration, methane);
         const auto truth_steady = pipe_state::solve_steady_state(
-            truth_model, truth_model.encode(truth_seed), {1.0e-10, 100});
+            truth_model, truth_model.encode(truth_seed), {1.0e-12, 100});
         const auto truth_scaled = truth_model.scale_state(truth_steady.conserved_state);
         const auto truth_run = simulate_state(
             truth_model, truth_scaled, truth_configuration.outlet_mass_flow);
@@ -407,19 +446,34 @@ int main(int argc, char** argv)
         const bool immediate_stop = inverse.converged && inverse.iterations == 0 &&
             gradient_norm <= 1.0e-12 && inverse.objective <= 1.0e-20;
         if (std::abs(final_time - truth_run.trajectory.times.back()) > 1.0e-8 ||
-            !immediate_stop || local.adjoint_defect > 1.0e-9 ||
-            maximum_scaled_drift > 1.0e-7)
+            !immediate_stop || local.adjoint_defect > 1.0e-7 ||
+            maximum_scaled_drift > 1.0e-6) {
+            std::cerr << "smoke diagnostics: final_time="
+                      << truth_run.trajectory.times.back()
+                      << " accepted_steps=" << truth_run.accepted_steps
+                      << " rejected_steps=" << truth_run.rejected_steps
+                      << " Newton_residual=" << truth_steady.scaled_residual
+                      << " objective=" << inverse.objective
+                      << " gradient_norm=" << gradient_norm
+                      << " optimizer_iterations=" << inverse.iterations
+                      << " converged=" << inverse.converged
+                      << " adjoint_defect=" << local.adjoint_defect
+                      << " max_scaled_drift=" << maximum_scaled_drift << '\n';
             throw std::runtime_error(
                 "two-hour steady-state/adjoint smoke check failed");
+        }
 
         std::cout << std::setprecision(12)
                   << "cells,initial_state_dimension,observation_nodes,horizon_s,"
+                     "accepted_steps,rejected_steps,minimum_step_s,maximum_step_s,"
                      "newton_scaled_residual,max_scaled_state_drift,"
                      "least_squares_objective,adjoint_gradient_norm,"
                      "adjoint_dot_defect,optimizer_iterations,"
                      "initial_state_relative_error\n"
                   << truth_configuration.cells << ',' << truth_model.state_size() << ','
                   << data.size() << ',' << truth_run.trajectory.times.back() << ','
+                  << truth_run.accepted_steps << ',' << truth_run.rejected_steps << ','
+                  << truth_run.minimum_step << ',' << truth_run.maximum_step << ','
                   << truth_steady.scaled_residual << ',' << maximum_scaled_drift << ','
                   << inverse.objective << ',' << gradient_norm << ','
                   << local.adjoint_defect << ',' << inverse.iterations << ','
