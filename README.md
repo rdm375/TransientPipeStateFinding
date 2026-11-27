@@ -78,34 +78,48 @@ pipe_state::IsothermalPipeModel model(configuration, methane);
 
 `pipe_transient_truth` uses the Newton initializer for a seed, solves the
 Peng–Robinson/Colebrook steady equations cell by cell, and writes a 15-second
-ASDoLE transient with a known outlet-flow step to CSV. The transient state
-recovery example is runnable with:
+ASDoLE transient with a known outlet-flow step to CSV. The deterministic
+two-hour steady-state/adjoint smoke test is runnable with:
 
 ```sh
 cmake --build build --target pipe_transient_state_recovery --parallel
 ./build/pipe_transient_state_recovery
 ```
 
-This synthetic inverse case observes only the transient outlet pressure and
-recovers the unknown initial steady flow. The state objective gradient is
-pulled back through ASDoLE's discrete trajectory adjoint; the steady-profile
-flow direction comes from implicit differentiation of the cellwise momentum
-balance. A matching trajectory tangent supplies the scalar Gauss–Newton
-curvature. The example reports the tangent/adjoint dot defect and checks the
-analytic pipe Hessian action against a directional difference of the Jacobian.
-The transient recovery case currently supports the standard pure-methane
-Peng–Robinson EOS and Colebrook friction closure, for which the second-order
-actions are implemented analytically. Other EOS models need a second
-pressure-density derivative contract before they can use this exact adjoint
-path. The flow-state scaling is fixed by `Configuration::flow_state_scale`, so
-changing the unknown initial flow does not change coordinates during inversion.
+The smoke test defaults to a 20-cell mesh; run
+`./build/pipe_transient_state_recovery --cells 100` to use the standard
+100-cell grid. Both retain the 100 km pipe geometry and simulate 7200 seconds
+with a fixed, nonuniform time grid. Newton corrects the steady profile, which
+is then simulated under unchanged inlet-pressure and outlet-flow boundaries.
+The estimator starts at that same Newton state. This is deliberately the
+zero-residual sanity case: its observations match exactly, its adjoint
+objective gradient should vanish, and optimization should stop before a
+Gauss–Newton update.
 
-CTest runs this same recovery example:
+The objective uses outlet pressure and inlet mass flow, with equal weight per
+record and separate pressure/flow scales. Inlet pressure and outlet mass flow
+are prescribed boundary inputs, so they add no independent state information.
+The matrix-free observation sensitivity operator checks the discrete TLM and
+adjoint dot identity. This smoke test verifies the steady trajectory, exact
+fit, zero gradient, and immediate optimizer stopping; it does not test
+recovery from a perturbed initial state.
+
+The transient recovery derivative path supports standard pure-methane
+Peng–Robinson and Colebrook friction, including the second-order actions used
+by the discrete adjoint. Other EOS models need a second pressure-density
+derivative contract before using this exact adjoint path. The flow-state
+scaling remains fixed by `Configuration::flow_state_scale`.
+
+CTest runs this smoke test:
 
 ```sh
-ctest --test-dir build -R pipe_transient_state_recovery_regression \
-  --output-on-failure --timeout 60
+ctest --test-dir build -R pipe_two_hour_steady_state_smoke \
+  --output-on-failure --timeout 90
 ```
+
+## ASDoLE functionality audit
+
+See [docs/asdole-functionality-audit.md](docs/asdole-functionality-audit.md) for the module-by-module mapping from ASDoLE-Observability to this pipe example, including current scope and follow-on work.
 
 ## License
 

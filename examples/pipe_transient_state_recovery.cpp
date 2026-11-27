@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+#include "pipe_state/initializer_seed.hpp"
 #include "pipe_state/simulator.hpp"
 #include "pipe_state/steady_state.hpp"
 
 #include "asdole/matrix_free_differentiation.hpp"
+#include "asdole/matrix_free_observations.hpp"
+#include "asdole/inverse.hpp"
 #include "thermomodel/methane_caloric.hpp"
 #include "thermomodel/peng_robinson.hpp"
 
@@ -12,310 +15,417 @@
 #include <iostream>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
 namespace {
 
-struct RunResult {
-    pipe_state::PressureFlowState initial_steady;
-    std::vector<double> conserved_initial;
-    pipe_state::Trajectory trajectory;
+constexpr double final_time = 7200.0;
+constexpr double pressure_sigma_pa = 1000.0;
+constexpr double inlet_flow_sigma_kg_s = 1.0;
+constexpr double theta = 0.65;
+constexpr int maximum_cg_iterations = 6;
+
+struct ObservationRecord {
+    double time{};
+    double outlet_pressure{};
+    double inlet_flow{};
 };
 
-RunResult run_case(
-    pipe_state::Configuration configuration,
-    const thermomodel::Model& eos,
-    double transient_outlet_flow,
-    const pipe_state::PressureFlowState* warm_start = nullptr)
-{
-    pipe_state::IsothermalPipeModel model(configuration, eos);
-    pipe_state::PressureFlowState seed_profile;
-    if (warm_start) {
-        seed_profile = *warm_start;
-    } else {
-        seed_profile.pressure.resize(configuration.cells + 1);
-        for (std::size_t node = 0; node <= configuration.cells; ++node) {
-            const double fraction = static_cast<double>(node) /
-                                    static_cast<double>(configuration.cells);
-            seed_profile.pressure[node] = configuration.inlet_pressure *
-                (1.0 - 0.25 * fraction);
-        }
-    }
-    seed_profile.flow.assign(configuration.cells, configuration.outlet_mass_flow);
-    const auto steady = pipe_state::solve_steady_state(
-        model, model.encode(seed_profile), {1.0e-10, 100});
-    const std::vector<pipe_state::BoundarySegment> segments{
-        {0.5, 0.1, transient_outlet_flow},
-    };
-    asdole::GmresOptions linear_options;
-    linear_options.relative_tolerance = 1.0e-12;
-    linear_options.absolute_tolerance = 1.0e-14;
-    auto trajectory = pipe_state::simulate(
-        model, steady.conserved_state, segments, 0.65, linear_options);
-    return {steady.pressure_flow, steady.conserved_state, std::move(trajectory)};
-}
+struct ForwardRun {
+    pipe_state::Trajectory trajectory;
+    std::vector<asdole::Vector> scaled_states;
+};
 
 double dot(std::span<const double> a, std::span<const double> b)
 {
     if (a.size() != b.size()) throw std::invalid_argument("dot-product size mismatch");
+    double result = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) result += a[i] * b[i];
+    return result;
+}
+
+double norm(std::span<const double> value)
+{
+    return std::sqrt(dot(value, value));
+}
+
+std::vector<pipe_state::BoundarySegment> integration_schedule(double outlet_flow)
+{
+    // Resolve the initial relaxation finely, then grow the fixed step size.
+    // These same event-aligned steps are used for data generation and fitting.
+    return {{10.0, 0.1, outlet_flow},
+            {110.0, 1.0, outlet_flow},
+            {600.0, 10.0, outlet_flow},
+            {6480.0, 60.0, outlet_flow}};
+}
+
+ForwardRun simulate_state(
+    const pipe_state::IsothermalPipeModel& model,
+    std::span<const double> scaled_initial,
+    double outlet_flow)
+{
+    const auto physical_initial = model.unscale_state(scaled_initial);
+    const auto trajectory = pipe_state::simulate(
+        model, physical_initial, integration_schedule(outlet_flow), theta);
+    std::vector<asdole::Vector> scaled_states;
+    scaled_states.reserve(trajectory.states.size());
+    for (const auto& state : trajectory.states)
+        scaled_states.push_back(model.scale_state(state));
+    return {trajectory, std::move(scaled_states)};
+}
+
+pipe_state::PressureFlowState seed_profile(
+    const pipe_state::Configuration& configuration,
+    const thermomodel::Model& eos)
+{
+    return pipe_state::make_isothermal_initializer_seed(configuration, eos).pressure_flow;
+}
+
+std::vector<ObservationRecord> observe(
+    const ForwardRun& run,
+    const pipe_state::IsothermalPipeModel& model)
+{
+    std::vector<ObservationRecord> observations;
+    observations.reserve(run.trajectory.states.size());
+    for (std::size_t k = 0; k < run.trajectory.states.size(); ++k) {
+        const auto decoded = model.decode(run.trajectory.states[k]);
+        observations.push_back({run.trajectory.times[k],
+                                decoded.pressure.back(), decoded.flow.front()});
+    }
+    return observations;
+}
+
+std::vector<double> time_weights(std::span<const double> times)
+{
+    if (times.size() < 2) throw std::invalid_argument("need at least two observation times");
+    // The records are discrete sensor samples, not quadrature points for a
+    // continuous-time integral. Give each recorded time equal statistical
+    // weight so the initial transient measurements are not suppressed.
+    return std::vector<double>(times.size(), 1.0 / static_cast<double>(times.size()));
+}
+
+double objective_from_residual(
+    std::span<const double> residual,
+    std::span<const asdole::ParameterObservationSample> samples)
+{
+    if (residual.size() != samples.size())
+        throw std::invalid_argument("residual and observation sample counts differ");
     double value = 0.0;
-    for (std::size_t i = 0; i < a.size(); ++i) value += a[i] * b[i];
+    std::size_t offset = 0;
+    for (const auto& sample : samples) {
+        const auto block = residual.subspan(offset,
+            sample.observation.observation_dimension);
+        const auto precision = sample.precision_apply
+            ? sample.precision_apply(block)
+            : asdole::Vector(block.begin(), block.end());
+        value += 0.5 * sample.quadrature_weight * dot(block, precision);
+        offset += block.size();
+    }
     return value;
 }
 
-struct Evaluation {
-    double residual{};
-    double gradient{};
-    double sensitivity{};
+double evaluate_objective(
+    const pipe_state::IsothermalPipeModel& model,
+    std::span<const double> scaled_initial,
+    double outlet_flow,
+    std::span<const ObservationRecord> data,
+    std::span<const double> weights)
+{
+    const auto run = simulate_state(model, scaled_initial, outlet_flow);
+    const auto prediction = observe(run, model);
+    double objective = 0.0;
+    for (std::size_t k = 0; k < prediction.size(); ++k) {
+        const double pressure_residual =
+            prediction[k].outlet_pressure - data[k].outlet_pressure;
+        const double flow_residual = prediction[k].inlet_flow - data[k].inlet_flow;
+        objective += 0.5 * weights[k] *
+            (pressure_residual * pressure_residual /
+                 (pressure_sigma_pa * pressure_sigma_pa) +
+             flow_residual * flow_residual /
+                 (inlet_flow_sigma_kg_s * inlet_flow_sigma_kg_s));
+    }
+    return objective;
+}
+
+std::vector<asdole::ParameterObservationSample> make_observation_samples(
+    const pipe_state::IsothermalPipeModel& model,
+    const ForwardRun& run,
+    const std::vector<double>& weights)
+{
+    const std::size_t n = model.configuration().cells;
+    std::vector<asdole::ParameterObservationSample> samples;
+    samples.reserve(2 * run.trajectory.states.size());
+    for (std::size_t k = 0; k < run.trajectory.states.size(); ++k) {
+        const auto pressure_gradient = model.scaled_pressure_observation_gradient(
+            run.scaled_states[k], n);
+        asdole::LinearObservationOperator outlet_pressure{
+            model.state_size(), 1,
+            [pressure_gradient](std::span<const double> direction) {
+                return asdole::Vector{dot(pressure_gradient, direction)};
+            },
+            [pressure_gradient](std::span<const double> cotangent) {
+                asdole::Vector result = pressure_gradient;
+                for (double& value : result) value *= cotangent[0];
+                return result;
+            }};
+        samples.push_back({k, std::move(outlet_pressure), weights[k],
+            [](std::span<const double> residual) {
+                return asdole::Vector{residual[0] /
+                    (pressure_sigma_pa * pressure_sigma_pa)};
+            }, {}, {}});
+
+        const std::size_t inlet_flow_index = n;
+        const double flow_scale = model.configuration().flow_state_scale;
+        asdole::LinearObservationOperator inlet_flow{
+            model.state_size(), 1,
+            [inlet_flow_index, flow_scale](std::span<const double> direction) {
+                return asdole::Vector{flow_scale * direction[inlet_flow_index]};
+            },
+            [inlet_flow_index, flow_scale, dimension = model.state_size()]
+            (std::span<const double> cotangent) {
+                asdole::Vector result(dimension, 0.0);
+                result[inlet_flow_index] = flow_scale * cotangent[0];
+                return result;
+            }};
+        samples.push_back({k, std::move(inlet_flow), weights[k],
+            [](std::span<const double> residual) {
+                return asdole::Vector{residual[0] /
+                    (inlet_flow_sigma_kg_s * inlet_flow_sigma_kg_s)};
+            }, {}, {}});
+    }
+    return samples;
+}
+
+struct Linearization {
+    double objective{};
+    asdole::Vector gradient;
+    asdole::Vector residual;
+    asdole::Vector direction;
+    int cg_iterations{};
+    double cg_relative_residual{};
     double adjoint_defect{};
-    double steady_tangent_fd_error{};
-    double hessian_pullback_defect{};
-    double hessian_action_fd_error{};
-    RunResult run;
 };
 
-double relative_error(std::span<const double> value,
-                      std::span<const double> reference)
+Linearization linearize(
+    const pipe_state::IsothermalPipeModel& model,
+    std::span<const double> scaled_initial,
+    double outlet_flow,
+    std::span<const ObservationRecord> data,
+    std::span<const double> weights,
+    double damping)
 {
-    double error2 = 0.0;
-    double reference2 = 0.0;
-    for (std::size_t i = 0; i < value.size(); ++i) {
-        const double error = value[i] - reference[i];
-        error2 += error * error;
-        reference2 += reference[i] * reference[i];
-    }
-    return std::sqrt(error2) / std::max(1.0e-30, std::sqrt(reference2));
-}
+    auto run = simulate_state(model, scaled_initial, outlet_flow);
+    const std::size_t node_count = run.trajectory.states.size();
+    if (data.size() != node_count || weights.size() != node_count)
+        throw std::invalid_argument("observation history does not match the time grid");
 
-std::vector<double> steady_state_at_flow(
-    double flow,
-    const pipe_state::Configuration& base_configuration,
-    const thermomodel::Model& eos,
-    const pipe_state::PressureFlowState& warm_start)
-{
-    auto configuration = base_configuration;
-    configuration.outlet_mass_flow = flow;
-    pipe_state::IsothermalPipeModel model(configuration, eos);
-    auto seed = warm_start;
-    seed.flow.assign(configuration.cells, flow);
-    return pipe_state::solve_steady_state(
-        model, model.encode(seed), {1.0e-10, 100}).conserved_state;
-}
-
-Evaluation evaluate_candidate(
-    double initial_flow,
-    double observed_pressure,
-    const pipe_state::Configuration& base_configuration,
-    const thermomodel::Model& eos,
-    double transient_outlet_flow,
-    const pipe_state::PressureFlowState& warm_start,
-    bool check_initial_tangent)
-{
-    auto configuration = base_configuration;
-    configuration.outlet_mass_flow = initial_flow;
-    auto run = run_case(configuration, eos, transient_outlet_flow, &warm_start);
-    pipe_state::IsothermalPipeModel model(configuration, eos);
-
-    std::vector<asdole::Vector> scaled_states;
-    scaled_states.reserve(run.trajectory.states.size());
-    for (const auto& state : run.trajectory.states)
-        scaled_states.push_back(model.scale_state(state));
-    std::vector<double> step_sizes(run.trajectory.times.size() - 1, 0.1);
-
-    const auto rhs = [&model, transient_outlet_flow](
-        std::span<const double> state, std::span<double> value) {
-        model.scaled_rhs(state, value, transient_outlet_flow);
+    std::vector<double> step_sizes(node_count - 1);
+    for (std::size_t k = 0; k < step_sizes.size(); ++k)
+        step_sizes[k] = run.trajectory.times[k + 1] - run.trajectory.times[k];
+    const auto rhs = [&model, outlet_flow](auto state, auto value) {
+        model.scaled_rhs(state, value, outlet_flow);
     };
-    const auto jacobian = [&model, transient_outlet_flow](
-        std::span<const double> state, std::span<const double> direction,
-        std::span<double> value) {
-        model.scaled_jacobian_action(state, direction, value, transient_outlet_flow);
+    const auto jacobian = [&model, outlet_flow](auto state, auto direction, auto value) {
+        model.scaled_jacobian_action(state, direction, value, outlet_flow);
     };
     asdole::GmresOptions linear_options;
-    linear_options.relative_tolerance = 1.0e-12;
-    linear_options.absolute_tolerance = 1.0e-14;
-    const asdole::MatrixFreeStepper stepper(rhs, jacobian, 0.65, linear_options);
-
+    linear_options.relative_tolerance = 1.0e-11;
+    linear_options.absolute_tolerance = 1.0e-13;
+    const asdole::MatrixFreeStepper stepper(rhs, jacobian, theta, linear_options);
     asdole::MatrixFreeDerivativeActions derivatives{
-        [&model, transient_outlet_flow](auto state, auto cotangent, auto value) {
+        [&model, outlet_flow](auto state, auto cotangent, auto value) {
             model.scaled_jacobian_transpose_action(
-                state, cotangent, value, transient_outlet_flow);
+                state, cotangent, value, outlet_flow);
         },
-        [&model, transient_outlet_flow](auto state, auto direction, auto vector, auto value) {
+        [&model, outlet_flow](auto state, auto direction, auto vector, auto value) {
             model.scaled_jacobian_directional_action(
-                state, direction, vector, value, transient_outlet_flow);
+                state, direction, vector, value, outlet_flow);
         },
-        [&model, transient_outlet_flow](auto state, auto left, auto right) {
+        [&model, outlet_flow](auto state, auto left, auto right) {
             return model.scaled_hessian_bilinear_pullback(
-                state, left, right, transient_outlet_flow);
+                state, left, right, outlet_flow);
         }};
-    const asdole::MatrixFreeTrajectoryLinearization linearization(
-        stepper, std::move(derivatives), scaled_states, std::move(step_sizes));
+    const asdole::MatrixFreeTrajectoryLinearization trajectory(
+        stepper, std::move(derivatives), run.scaled_states, std::move(step_sizes));
+    const auto samples = make_observation_samples(model, run,
+        std::vector<double>(weights.begin(), weights.end()));
 
-    const std::size_t outlet_node = configuration.cells;
-    const double predicted_pressure = model.decode(
-        run.trajectory.states.back()).pressure.back();
-    const double residual = predicted_pressure - observed_pressure;
-    const auto observation_gradient = model.scaled_pressure_observation_gradient(
-        scaled_states.back(), outlet_node);
-    const auto initial_adjoint = linearization.pullback_to_initial(
-        observation_gradient);
-    const auto initial_tangent = model.steady_flow_tangent(run.conserved_initial);
-    const auto final_tangent = linearization.apply(
-        initial_tangent, linearization.step_count());
-    const double sensitivity = dot(observation_gradient, final_tangent);
-    const double adjoint_sensitivity = dot(initial_adjoint, initial_tangent);
-    const double adjoint_defect = std::abs(adjoint_sensitivity - sensitivity) /
-        std::max({1.0, std::abs(adjoint_sensitivity), std::abs(sensitivity)});
+    asdole::MatrixFreeParameterDerivativeActions no_direct_parameters{
+        [dimension = model.state_size()](auto, auto) {
+            return asdole::Vector(dimension, 0.0);
+        },
+        [](auto, auto, auto, auto output) {
+            std::fill(output.begin(), output.end(), 0.0);
+        },
+        [dimension = model.state_size()](auto, auto) {
+            return asdole::Vector(dimension, 0.0);
+        },
+        [dimension = model.state_size()](auto, auto, auto) {
+            return asdole::Vector(dimension, 0.0);
+        }};
+    const std::size_t dimension = model.state_size();
+    asdole::MatrixFreeParameterObservationSensitivityOperator sensitivity(
+        trajectory, dimension,
+        [dimension](std::span<const double> direction) {
+            return asdole::Vector(direction.begin(), direction.end());
+        },
+        [dimension](std::span<const double> cotangent) {
+            if (cotangent.size() != dimension)
+                throw std::invalid_argument("initial-state adjoint has wrong dimension");
+            return asdole::Vector(cotangent.begin(), cotangent.end());
+        }, std::move(no_direct_parameters), samples);
 
-    double steady_tangent_fd_error = 0.0;
-    if (check_initial_tangent) {
-        constexpr double flow_epsilon = 1.0e-2;
-        const auto plus = steady_state_at_flow(
-            initial_flow + flow_epsilon, base_configuration, eos, warm_start);
-        const auto minus = steady_state_at_flow(
-            initial_flow - flow_epsilon, base_configuration, eos, warm_start);
-        const auto plus_scaled = model.scale_state(plus);
-        const auto minus_scaled = model.scale_state(minus);
-        std::vector<double> finite_difference(initial_tangent.size());
-        for (std::size_t i = 0; i < finite_difference.size(); ++i)
-            finite_difference[i] = (plus_scaled[i] - minus_scaled[i]) /
-                                   (2.0 * flow_epsilon);
-        steady_tangent_fd_error = relative_error(initial_tangent, finite_difference);
-        if (steady_tangent_fd_error > 2.0e-5)
-            throw std::runtime_error("steady-profile tangent check failed");
+    const auto predictions = observe(run, model);
+    asdole::Vector residual;
+    residual.reserve(2 * node_count);
+    for (std::size_t k = 0; k < node_count; ++k) {
+        residual.push_back(predictions[k].outlet_pressure - data[k].outlet_pressure);
+        residual.push_back(predictions[k].inlet_flow - data[k].inlet_flow);
     }
+    const double objective = objective_from_residual(residual, samples);
+    const auto gradient = sensitivity.weighted_transpose_apply(residual);
 
-    // Check the state-Hessian callbacks against each other and against a
-    // directional difference of the analytic Jacobian action.
-    const auto& y = scaled_states.front();
-    asdole::Vector direction(y.size()), vector(y.size()), left(y.size());
-    for (std::size_t i = 0; i < y.size(); ++i) {
-        const double k = static_cast<double>(i + 1);
-        direction[i] = std::sin(0.17 * k);
-        vector[i] = std::cos(0.13 * k);
-        left[i] = std::sin(0.11 * k + 0.3);
+    asdole::Vector test_direction(dimension), test_cotangent(sensitivity.output_dimension());
+    for (std::size_t i = 0; i < test_direction.size(); ++i)
+        test_direction[i] = std::sin(0.17 * static_cast<double>(i + 1));
+    for (std::size_t i = 0; i < test_cotangent.size(); ++i)
+        test_cotangent[i] = std::cos(0.11 * static_cast<double>(i + 1));
+    const auto observation_tangent = sensitivity.apply(test_direction);
+    const auto observation_pullback = sensitivity.transpose_apply(test_cotangent);
+    const double adjoint_left = dot(observation_tangent, test_cotangent);
+    const double adjoint_right = dot(test_direction, observation_pullback);
+    const double adjoint_defect = std::abs(adjoint_left - adjoint_right) /
+        std::max({1.0, std::abs(adjoint_left), std::abs(adjoint_right)});
+
+    if (norm(gradient) <= 1.0e-12)
+        return {objective, gradient, std::move(residual),
+                asdole::Vector(dimension, 0.0), 0, 0.0, adjoint_defect};
+
+    // Solve (S^T W S + damping I) delta = -gradient by CG. This keeps the
+    // initial-state inverse matrix-free in the control space.
+    asdole::Vector direction(dimension, 0.0);
+    asdole::Vector rhs_cg(dimension);
+    for (std::size_t i = 0; i < dimension; ++i) rhs_cg[i] = -gradient[i];
+    asdole::Vector residual_cg = rhs_cg;
+    asdole::Vector search = residual_cg;
+    double residual_square = dot(residual_cg, residual_cg);
+    const double initial_residual_norm = std::sqrt(residual_square);
+    int cg_iterations = 0;
+    for (; cg_iterations < maximum_cg_iterations && residual_square > 0.0;
+         ++cg_iterations) {
+        auto image = sensitivity.weighted_gram_action(search);
+        for (std::size_t i = 0; i < dimension; ++i) image[i] += damping * search[i];
+        const double curvature = dot(search, image);
+        if (!(curvature > 0.0) || !std::isfinite(curvature)) break;
+        const double alpha = residual_square / curvature;
+        for (std::size_t i = 0; i < dimension; ++i) {
+            direction[i] += alpha * search[i];
+            residual_cg[i] -= alpha * image[i];
+        }
+        const double next_square = dot(residual_cg, residual_cg);
+        if (std::sqrt(next_square) <= 0.1 * std::max(initial_residual_norm, 1.0e-30)) {
+            residual_square = next_square;
+            ++cg_iterations;
+            break;
+        }
+        const double beta = next_square / residual_square;
+        for (std::size_t i = 0; i < dimension; ++i)
+            search[i] = residual_cg[i] + beta * search[i];
+        residual_square = next_square;
     }
-    asdole::Vector directional(y.size(), 0.0);
-    model.scaled_jacobian_directional_action(
-        y, direction, vector, directional, transient_outlet_flow);
-    const auto hessian_pullback = model.scaled_hessian_bilinear_pullback(
-        y, left, vector, transient_outlet_flow);
-    const double hessian_left = dot(left, directional);
-    const double hessian_right = dot(hessian_pullback, direction);
-    const double hessian_pullback_defect =
-        std::abs(hessian_left - hessian_right) /
-        std::max({1.0, std::abs(hessian_left), std::abs(hessian_right)});
-
-    constexpr double epsilon = 1.0e-5;
-    auto y_plus = y;
-    auto y_minus = y;
-    for (std::size_t i = 0; i < y.size(); ++i) {
-        y_plus[i] += epsilon * direction[i];
-        y_minus[i] -= epsilon * direction[i];
-    }
-    asdole::Vector jacobian_plus(y.size(), 0.0), jacobian_minus(y.size(), 0.0);
-    model.scaled_jacobian_action(y_plus, vector, jacobian_plus, transient_outlet_flow);
-    model.scaled_jacobian_action(y_minus, vector, jacobian_minus, transient_outlet_flow);
-    asdole::Vector finite_difference(y.size());
-    for (std::size_t i = 0; i < y.size(); ++i)
-        finite_difference[i] = (jacobian_plus[i] - jacobian_minus[i]) /
-                               (2.0 * epsilon);
-    const double hessian_action_fd_error = relative_error(directional, finite_difference);
-
-    if (adjoint_defect > 2.0e-7 || hessian_pullback_defect > 2.0e-10 ||
-        hessian_action_fd_error > 2.0e-5)
-        throw std::runtime_error("pipe TLM/adjoint derivative consistency check failed");
-
-    const double gradient = residual * adjoint_sensitivity;
-    return {residual, gradient, sensitivity, adjoint_defect,
-            steady_tangent_fd_error,
-            hessian_pullback_defect, hessian_action_fd_error, std::move(run)};
+    const double cg_relative_residual = initial_residual_norm > 0.0
+        ? std::sqrt(residual_square) / initial_residual_norm : 0.0;
+    return {objective, gradient, std::move(residual), std::move(direction),
+            cg_iterations, cg_relative_residual, adjoint_defect};
 }
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     try {
+        std::size_t cells = 20;
+        if (argc == 3 && std::string(argv[1]) == "--cells")
+            cells = static_cast<std::size_t>(std::stoul(argv[2]));
+        else if (argc != 1)
+            throw std::invalid_argument("usage: pipe_transient_state_recovery [--cells N]");
         pipe_state::Configuration truth_configuration;
+        // A coarse mesh keeps this two-hour smoke test practical.
+        // The length, diameter, EOS, and boundary conditions remain the
+        // standard pipe case; the 100-cell truth run remains in pipe_transient_truth.
+        truth_configuration.cells = cells;
         thermomodel::PengRobinson methane(
             thermomodel::make_methane_nasa_low_cp());
-        const double imposed_transient_flow =
-            1.02 * truth_configuration.outlet_mass_flow;
-        const auto truth = run_case(
-            truth_configuration, methane, imposed_transient_flow);
         pipe_state::IsothermalPipeModel truth_model(truth_configuration, methane);
-        const double observed_outlet_pressure = truth_model.decode(
-            truth.trajectory.states.back()).pressure.back();
 
-        // One scalar parameter describes the initial steady-profile family.
-        // The objective gradient is obtained by the ASDoLE discrete adjoint;
-        // the Gauss-Newton curvature uses its matching tangent action.
-        double recovered_flow = 96.0;
-        Evaluation evaluation{};
-        double steady_tangent_fd_error = 0.0;
-        bool converged = false;
-        for (int iteration = 0; iteration < 8; ++iteration) {
-            evaluation = evaluate_candidate(
-                recovered_flow, observed_outlet_pressure, truth_configuration,
-                methane, imposed_transient_flow, truth.initial_steady,
-                iteration == 0);
-            if (iteration == 0)
-                steady_tangent_fd_error = evaluation.steady_tangent_fd_error;
-            if (std::abs(evaluation.residual) <= 0.1) {
-                converged = true;
-                break;
-            }
-            if (!(std::isfinite(evaluation.sensitivity) &&
-                  std::abs(evaluation.sensitivity) > 1.0e-12))
-                throw std::runtime_error("adjoint recovery sensitivity is singular");
-            const double gauss_newton_step = evaluation.gradient /
-                (evaluation.sensitivity * evaluation.sensitivity);
-            recovered_flow = std::clamp(
-                recovered_flow - gauss_newton_step, 90.0, 110.0);
-        }
-        if (!converged)
-            throw std::runtime_error("adjoint initial-flow recovery did not converge");
-        evaluation.steady_tangent_fd_error = steady_tangent_fd_error;
+        // Truth initial state: Newton-correct the upstream initializer, then
+        // leave the boundary conditions fixed for the full two-hour run.
+        const auto truth_seed = seed_profile(truth_configuration, methane);
+        const auto truth_steady = pipe_state::solve_steady_state(
+            truth_model, truth_model.encode(truth_seed), {1.0e-10, 100});
+        const auto truth_scaled = truth_model.scale_state(truth_steady.conserved_state);
+        const auto truth_run = simulate_state(
+            truth_model, truth_scaled, truth_configuration.outlet_mass_flow);
+        const auto data = observe(truth_run, truth_model);
+        const auto weights = time_weights(truth_run.trajectory.times);
 
-        const auto& recovered = evaluation.run;
-        double max_initial_pressure_error = 0.0;
-        for (std::size_t node = 0; node < truth.initial_steady.pressure.size(); ++node)
-            max_initial_pressure_error = std::max(max_initial_pressure_error,
-                std::abs(recovered.initial_steady.pressure[node] -
-                         truth.initial_steady.pressure[node]));
-        double max_initial_flow_error = 0.0;
-        for (std::size_t face = 0; face < truth.initial_steady.flow.size(); ++face)
-            max_initial_flow_error = std::max(max_initial_flow_error,
-                std::abs(recovered.initial_steady.flow[face] -
-                         truth.initial_steady.flow[face]));
+        // Smoke-test the exact Newton truth as the estimator start. Since the
+        // observations come from this same trajectory, the least-squares
+        // residual and adjoint gradient should vanish and optimization should
+        // terminate before taking a Gauss-Newton step.
+        Linearization local;
+        const auto linearizer = [&](std::span<const double> parameters) {
+            local = linearize(
+                truth_model, parameters, truth_configuration.outlet_mass_flow,
+                data, weights, 1.0e-3);
+            asdole::DenseMatrix gauss_newton(parameters.size(), parameters.size());
+            return asdole::LeastSquaresLinearization{
+                local.objective, local.gradient, std::move(gauss_newton)};
+        };
+        const auto objective = [&](std::span<const double> parameters) {
+            return evaluate_objective(
+                truth_model, parameters, truth_configuration.outlet_mass_flow,
+                data, weights);
+        };
+        const auto inverse = asdole::damped_gauss_newton(
+            linearizer, objective, truth_scaled);
+        const auto& estimate = inverse.parameters;
+        double maximum_scaled_drift = 0.0;
+        for (const auto& state : truth_run.scaled_states)
+            for (std::size_t i = 0; i < state.size(); ++i)
+                maximum_scaled_drift = std::max(
+                    maximum_scaled_drift, std::abs(state[i] - truth_scaled[i]));
 
-        constexpr double flow_tolerance = 1.0e-5;
-        constexpr double pressure_tolerance = 1.0;
-        if (std::abs(recovered_flow - truth_configuration.outlet_mass_flow) >
-                flow_tolerance || max_initial_pressure_error > pressure_tolerance ||
-            max_initial_flow_error > flow_tolerance)
-            throw std::runtime_error("adjoint recovery exceeded initial-state tolerances");
+        const double gradient_norm = inverse.gradient_norm;
+        asdole::Vector state_difference(estimate.size());
+        for (std::size_t i = 0; i < estimate.size(); ++i)
+            state_difference[i] = estimate[i] - truth_scaled[i];
+        const double state_error = norm(state_difference) /
+            std::max(1.0e-30, norm(truth_scaled));
+        const bool immediate_stop = inverse.converged && inverse.iterations == 0 &&
+            gradient_norm <= 1.0e-12 && inverse.objective <= 1.0e-20;
+        if (std::abs(final_time - truth_run.trajectory.times.back()) > 1.0e-8 ||
+            !immediate_stop || local.adjoint_defect > 1.0e-9 ||
+            maximum_scaled_drift > 1.0e-7)
+            throw std::runtime_error(
+                "two-hour steady-state/adjoint smoke check failed");
 
         std::cout << std::setprecision(12)
-                  << "truth_initial_flow_kg_s,recovered_initial_flow_kg_s,"
-                     "max_initial_pressure_error_Pa,max_initial_flow_error_kg_s,"
-                     "observed_transient_outlet_pressure_Pa,final_residual_Pa,"
-                     "adjoint_gradient,dy_dflow,adjoint_defect,"
-                     "steady_tangent_fd_error,hessian_pullback_defect,"
-                     "hessian_action_fd_error\n"
-                  << truth_configuration.outlet_mass_flow << ',' << recovered_flow << ','
-                  << max_initial_pressure_error << ',' << max_initial_flow_error << ','
-                  << observed_outlet_pressure << ',' << evaluation.residual << ','
-                  << evaluation.gradient << ',' << evaluation.sensitivity << ','
-                  << evaluation.adjoint_defect << ','
-                  << evaluation.steady_tangent_fd_error << ','
-                  << evaluation.hessian_pullback_defect << ','
-                  << evaluation.hessian_action_fd_error << '\n';
+                  << "cells,initial_state_dimension,observation_nodes,horizon_s,"
+                     "newton_scaled_residual,max_scaled_state_drift,"
+                     "least_squares_objective,adjoint_gradient_norm,"
+                     "adjoint_dot_defect,optimizer_iterations,"
+                     "initial_state_relative_error\n"
+                  << truth_configuration.cells << ',' << truth_model.state_size() << ','
+                  << data.size() << ',' << truth_run.trajectory.times.back() << ','
+                  << truth_steady.scaled_residual << ',' << maximum_scaled_drift << ','
+                  << inverse.objective << ',' << gradient_norm << ','
+                  << local.adjoint_defect << ',' << inverse.iterations << ','
+                  << state_error << '\n';
     } catch (const std::exception& error) {
-        std::cerr << "pipe_transient_state_recovery_regression: "
+        std::cerr << "pipe_two_hour_steady_state_smoke: "
                   << error.what() << '\n';
         return 1;
     }

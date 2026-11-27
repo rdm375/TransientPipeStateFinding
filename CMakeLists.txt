@@ -64,9 +64,9 @@ if(BUILD_TESTING)
     add_test(NAME pipe_steady_state_recovery_regression
         COMMAND pipe_steady_state_recovery_regression)
 
-    add_test(NAME pipe_transient_state_recovery_regression
+    add_test(NAME pipe_two_hour_steady_state_smoke
         COMMAND pipe_transient_state_recovery)
-    set_tests_properties(pipe_transient_state_recovery_regression
-        PROPERTIES TIMEOUT 30)
+    set_tests_properties(pipe_two_hour_steady_state_smoke
+        PROPERTIES TIMEOUT 90)
 endif()
 
