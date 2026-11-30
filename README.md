@@ -57,6 +57,10 @@ cmake --build build --parallel
 ./build/pipe_transient_truth > standard-transient.csv
 ```
 
+The optimized four-hour recovery target also uses the cached-stage overload in
+`ASDoLE-Observability/include/asdole/matrix_free_differentiation.hpp`. Apply
+the companion ASDoLE patch to that checkout before building this target.
+
 The steady-state recovery regression hides the outlet flow, uses only the
 outlet-pressure observation to infer it, and checks the reconstructed full
 steady profile against the known state:
@@ -116,6 +120,40 @@ CTest runs this smoke test:
 ```sh
 ctest --test-dir build -R pipe_two_hour_steady_state_smoke \
   --output-on-failure --timeout 90
+```
+
+The next regression adds transient forward dynamics without changing the
+steady test. It starts from the same corrected Newton profile, runs a
+deterministic 300-second prehistory at 102 kg/s, then returns the outlet flow
+to 100 kg/s for a 600-second adaptive analysis window. The resulting initial
+analysis state is unsteady and distinct from the Newton state. This test checks
+that the state evolves and the observations remain finite, using the full
+100-cell mesh and ASDoLE's adaptive step-size controller. It deliberately
+leaves adjoint evaluation to the steady smoke test; recovery from the Newton
+profile is the next state-finding milestone.
+
+```sh
+ctest --test-dir build -R pipe_transient_adjoint_smoke \
+  --output-on-failure --timeout 90
+```
+
+The four-hour transient recovery regression is a separate target and uses
+the full 100-cell standard mesh by default. It performs one full-horizon fit
+of the initial state from all four hours of outlet-pressure and inlet-flow
+observations sampled every 15 seconds. The truth initial state comes from a
+deterministic one-hour 102 kg/s prehistory; the optimizer starts from the
+nominal 100 kg/s Newton steady profile. The adaptive integration grid is
+frozen for optimization, and observations between its nodes use
+piecewise-linear state interpolation included in the discrete adjoint.
+Recovered-state errors at four transient times are reported as diagnostics.
+Pass `--cells 20` for a quicker coarse-grid check. The CTest timeout is one
+hour. The adjoint gradient drives a limited-memory BFGS search, and the
+trajectory linearization reuses cached primal stages.
+
+```sh
+cmake --build build --target pipe_four_hour_transient_state_recovery --parallel
+ctest --test-dir build -R pipe_four_hour_transient_state_recovery_regression \
+  --output-on-failure --timeout 3600
 ```
 
 ## ASDoLE functionality audit

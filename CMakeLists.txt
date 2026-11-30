@@ -54,6 +54,18 @@ target_link_libraries(pipe_transient_state_recovery PRIVATE pipe_state_model)
 target_compile_options(pipe_transient_state_recovery
     PRIVATE -Wall -Wextra -Wpedantic)
 
+add_executable(pipe_four_hour_transient_state_recovery
+    examples/pipe_four_hour_transient_state_recovery.cpp)
+target_link_libraries(pipe_four_hour_transient_state_recovery PRIVATE pipe_state_model)
+target_compile_options(pipe_four_hour_transient_state_recovery
+    PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(pipe_short_transient_state_recovery
+    examples/pipe_short_transient_state_recovery.cpp)
+target_link_libraries(pipe_short_transient_state_recovery PRIVATE pipe_state_model)
+target_compile_options(pipe_short_transient_state_recovery
+    PRIVATE -Wall -Wextra -Wpedantic)
+
 if(BUILD_TESTING)
     add_executable(pipe_steady_state_recovery_regression
         tests/steady_state_recovery_regression.cpp)
@@ -68,5 +80,20 @@ if(BUILD_TESTING)
         COMMAND pipe_transient_state_recovery)
     set_tests_properties(pipe_two_hour_steady_state_smoke
         PROPERTIES TIMEOUT 90)
+
+    add_test(NAME pipe_transient_forward_smoke
+        COMMAND pipe_transient_state_recovery --transient-smoke)
+    set_tests_properties(pipe_transient_forward_smoke
+        PROPERTIES TIMEOUT 90)
+
+    add_test(NAME pipe_four_hour_transient_state_recovery_regression
+        COMMAND pipe_four_hour_transient_state_recovery)
+    set_tests_properties(pipe_four_hour_transient_state_recovery_regression
+        PROPERTIES TIMEOUT 3600)
+
+    add_test(NAME pipe_short_transient_state_recovery_experiment
+        COMMAND pipe_short_transient_state_recovery)
+    set_tests_properties(pipe_short_transient_state_recovery_experiment
+        PROPERTIES TIMEOUT 300)
 endif()
 

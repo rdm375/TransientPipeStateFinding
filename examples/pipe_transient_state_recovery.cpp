@@ -24,6 +24,9 @@
 namespace {
 
 constexpr double final_time = 7200.0;
+constexpr double transient_prehistory_time = 300.0;
+constexpr double transient_analysis_time = 600.0;
+constexpr double transient_prehistory_flow = 102.0;
 constexpr double pressure_sigma_pa = 1000.0;
 constexpr double inlet_flow_sigma_kg_s = 1.0;
 constexpr double theta = 0.65;
@@ -60,7 +63,8 @@ double norm(std::span<const double> value)
 ForwardRun simulate_state(
     const pipe_state::IsothermalPipeModel& model,
     std::span<const double> scaled_initial,
-    double outlet_flow)
+    double outlet_flow,
+    double duration = final_time)
 {
     asdole::AdaptiveOptions adaptive_options;
     adaptive_options.absolute_tolerance = 1.0e-8;
@@ -86,16 +90,16 @@ ForwardRun simulate_state(
     double time = 0.0;
     double h = 0.1;
     std::size_t attempts = 0;
-    while (time < final_time) {
+    while (time < duration) {
         if (++attempts > 100000)
             throw std::runtime_error("adaptive pipe transient exceeded attempt limit");
-        const double remaining = final_time - time;
+        const double remaining = duration - time;
         h = std::min(h, remaining);
         const auto trial = stepper.step(state, h);
         const auto decision = controller.assess(state, trial.step, h);
         if (decision.accept) {
             state = trial.step.state;
-            time = h == remaining ? final_time : time + h;
+            time = h == remaining ? duration : time + h;
             run.trajectory.times.push_back(time);
             run.trajectory.states.push_back(model.unscale_state(state));
             run.scaled_states.push_back(state);
@@ -171,9 +175,10 @@ double evaluate_objective(
     std::span<const double> scaled_initial,
     double outlet_flow,
     std::span<const ObservationRecord> data,
-    std::span<const double> weights)
+    std::span<const double> weights,
+    double duration = final_time)
 {
-    const auto run = simulate_state(model, scaled_initial, outlet_flow);
+    const auto run = simulate_state(model, scaled_initial, outlet_flow, duration);
     const auto prediction = observe(run, model);
     double objective = 0.0;
     for (std::size_t k = 0; k < prediction.size(); ++k) {
@@ -254,9 +259,10 @@ Linearization linearize(
     double outlet_flow,
     std::span<const ObservationRecord> data,
     std::span<const double> weights,
-    double damping)
+    double damping,
+    double duration = final_time)
 {
-    auto run = simulate_state(model, scaled_initial, outlet_flow);
+    auto run = simulate_state(model, scaled_initial, outlet_flow, duration);
     const std::size_t node_count = run.trajectory.states.size();
     if (data.size() != node_count || weights.size() != node_count)
         throw std::invalid_argument("observation history does not match the time grid");
@@ -387,10 +393,15 @@ int main(int argc, char** argv)
 {
     try {
         std::size_t cells = 100;
-        if (argc == 3 && std::string(argv[1]) == "--cells")
+        bool transient_smoke = false;
+        if (argc == 2 && std::string(argv[1]) == "--transient-smoke") {
+            transient_smoke = true;
+        } else if (argc == 3 && std::string(argv[1]) == "--cells") {
             cells = static_cast<std::size_t>(std::stoul(argv[2]));
-        else if (argc != 1)
-            throw std::invalid_argument("usage: pipe_transient_state_recovery [--cells N]");
+        } else if (argc != 1) {
+            throw std::invalid_argument(
+                "usage: pipe_transient_state_recovery [--cells N | --transient-smoke]");
+        }
         pipe_state::Configuration truth_configuration;
         // Use the full standard 100-cell pipe mesh by default. A smaller mesh
         // remains available for quick local checks with --cells.
@@ -405,9 +416,57 @@ int main(int argc, char** argv)
         const auto truth_steady = pipe_state::solve_steady_state(
             truth_model, truth_model.encode(truth_seed), {1.0e-12, 100});
         const auto truth_scaled = truth_model.scale_state(truth_steady.conserved_state);
+        const double analysis_duration = transient_smoke
+            ? transient_analysis_time : final_time;
+        asdole::Vector analysis_initial = truth_scaled;
+        if (transient_smoke) {
+            const auto prehistory = simulate_state(
+                truth_model, truth_scaled, transient_prehistory_flow,
+                transient_prehistory_time);
+            analysis_initial = prehistory.scaled_states.back();
+        }
         const auto truth_run = simulate_state(
-            truth_model, truth_scaled, truth_configuration.outlet_mass_flow);
+            truth_model, analysis_initial, truth_configuration.outlet_mass_flow,
+            analysis_duration);
         const auto data = observe(truth_run, truth_model);
+        if (transient_smoke) {
+            double maximum_transient_drift = 0.0;
+            for (const auto& state : truth_run.scaled_states)
+                for (std::size_t i = 0; i < state.size(); ++i)
+                    maximum_transient_drift = std::max(maximum_transient_drift,
+                        std::abs(state[i] - analysis_initial[i]));
+
+            const bool finite_observations = std::all_of(
+                data.begin(), data.end(), [](const ObservationRecord& sample) {
+                    return std::isfinite(sample.outlet_pressure) &&
+                           std::isfinite(sample.inlet_flow);
+                });
+            if (truth_run.accepted_steps == 0 || !finite_observations ||
+                maximum_transient_drift <= 1.0e-7 ||
+                std::abs(analysis_duration -
+                         truth_run.trajectory.times.back()) > 1.0e-8)
+                throw std::runtime_error("transient forward smoke check failed");
+
+            asdole::Vector initial_offset(analysis_initial.size());
+            for (std::size_t i = 0; i < initial_offset.size(); ++i)
+                initial_offset[i] = analysis_initial[i] - truth_scaled[i];
+
+            std::cout << std::setprecision(12)
+                      << "cells,prehistory_s,prehistory_flow_kg_s,"
+                         "analysis_horizon_s,accepted_steps,rejected_steps,"
+                         "observation_nodes,initial_offset_from_newton,"
+                         "max_scaled_transient_drift\\n"
+                      << truth_configuration.cells << ','
+                      << transient_prehistory_time << ','
+                      << transient_prehistory_flow << ','
+                      << truth_run.trajectory.times.back() << ','
+                      << truth_run.accepted_steps << ','
+                      << truth_run.rejected_steps << ',' << data.size() << ','
+                      << norm(initial_offset) /
+                         std::max(1.0e-30, norm(truth_scaled)) << ','
+                      << maximum_transient_drift << '\\n';
+            return 0;
+        }
         const auto weights = time_weights(truth_run.trajectory.times);
 
         // Smoke-test the exact Newton truth as the estimator start. Since the
@@ -418,7 +477,7 @@ int main(int argc, char** argv)
         const auto linearizer = [&](std::span<const double> parameters) {
             local = linearize(
                 truth_model, parameters, truth_configuration.outlet_mass_flow,
-                data, weights, 1.0e-3);
+                data, weights, 1.0e-3, analysis_duration);
             asdole::DenseMatrix gauss_newton(parameters.size(), parameters.size());
             return asdole::LeastSquaresLinearization{
                 local.objective, local.gradient, std::move(gauss_newton)};
@@ -426,28 +485,31 @@ int main(int argc, char** argv)
         const auto objective = [&](std::span<const double> parameters) {
             return evaluate_objective(
                 truth_model, parameters, truth_configuration.outlet_mass_flow,
-                data, weights);
+                data, weights, analysis_duration);
         };
         const auto inverse = asdole::damped_gauss_newton(
-            linearizer, objective, truth_scaled);
+            linearizer, objective, analysis_initial);
         const auto& estimate = inverse.parameters;
         double maximum_scaled_drift = 0.0;
         for (const auto& state : truth_run.scaled_states)
             for (std::size_t i = 0; i < state.size(); ++i)
                 maximum_scaled_drift = std::max(
-                    maximum_scaled_drift, std::abs(state[i] - truth_scaled[i]));
+                    maximum_scaled_drift, std::abs(state[i] - analysis_initial[i]));
 
         const double gradient_norm = inverse.gradient_norm;
         asdole::Vector state_difference(estimate.size());
         for (std::size_t i = 0; i < estimate.size(); ++i)
-            state_difference[i] = estimate[i] - truth_scaled[i];
+            state_difference[i] = estimate[i] - analysis_initial[i];
         const double state_error = norm(state_difference) /
-            std::max(1.0e-30, norm(truth_scaled));
+            std::max(1.0e-30, norm(analysis_initial));
         const bool immediate_stop = inverse.converged && inverse.iterations == 0 &&
             gradient_norm <= 1.0e-12 && inverse.objective <= 1.0e-20;
-        if (std::abs(final_time - truth_run.trajectory.times.back()) > 1.0e-8 ||
+        const bool trajectory_check = transient_smoke
+            ? maximum_scaled_drift > 1.0e-7
+            : maximum_scaled_drift <= 1.0e-6;
+        if (std::abs(analysis_duration - truth_run.trajectory.times.back()) > 1.0e-8 ||
             !immediate_stop || local.adjoint_defect > 1.0e-7 ||
-            maximum_scaled_drift > 1.0e-6) {
+            !trajectory_check) {
             std::cerr << "smoke diagnostics: final_time="
                       << truth_run.trajectory.times.back()
                       << " accepted_steps=" << truth_run.accepted_steps
@@ -459,8 +521,9 @@ int main(int argc, char** argv)
                       << " converged=" << inverse.converged
                       << " adjoint_defect=" << local.adjoint_defect
                       << " max_scaled_drift=" << maximum_scaled_drift << '\n';
-            throw std::runtime_error(
-                "two-hour steady-state/adjoint smoke check failed");
+            throw std::runtime_error(transient_smoke
+                ? "transient adjoint smoke check failed"
+                : "two-hour steady-state/adjoint smoke check failed");
         }
 
         std::cout << std::setprecision(12)
@@ -469,7 +532,8 @@ int main(int argc, char** argv)
                      "newton_scaled_residual,max_scaled_state_drift,"
                      "least_squares_objective,adjoint_gradient_norm,"
                      "adjoint_dot_defect,optimizer_iterations,"
-                     "initial_state_relative_error\n"
+                     "initial_state_relative_error,initial_offset_from_newton,"
+                     "transient_smoke\n"
                   << truth_configuration.cells << ',' << truth_model.state_size() << ','
                   << data.size() << ',' << truth_run.trajectory.times.back() << ','
                   << truth_run.accepted_steps << ',' << truth_run.rejected_steps << ','
@@ -477,7 +541,8 @@ int main(int argc, char** argv)
                   << truth_steady.scaled_residual << ',' << maximum_scaled_drift << ','
                   << inverse.objective << ',' << gradient_norm << ','
                   << local.adjoint_defect << ',' << inverse.iterations << ','
-                  << state_error << '\n';
+                  << state_error << ','
+                  << (transient_smoke ? 1 : 0) << '\n';
     } catch (const std::exception& error) {
         std::cerr << "pipe_two_hour_steady_state_smoke: "
                   << error.what() << '\n';
