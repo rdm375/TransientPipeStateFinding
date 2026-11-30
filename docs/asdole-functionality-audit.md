@@ -45,18 +45,107 @@ not yet a transient-state recovery or adjoint test. The next state-finding
 milestone will use the Newton profile as the initial guess and the generated
 transient observations as data.
 
+## First transient state-recovery experiment
+
+`pipe_short_transient_state_recovery` makes that next step on a bounded
+600-second window. The truth initial state comes from a 300-second, 102 kg/s
+prehistory; the optimizer begins from the 100 kg/s Newton profile. The
+100-cell analysis trajectory uses a fixed 100 kg/s outlet-flow boundary and
+synthetic outlet-pressure/inlet-flow observations every three seconds. A
+single adjoint-gradient update is attempted. The result reports observation
+objective reduction, gradient checks, and initial/interior state errors.
+This short experiment evaluates the first update; it does not claim unique or
+complete recovery of the 200-coordinate initial state.
+
+## Direct SVD, numerical rank, and unresolved-error dynamics
+
+The short transient fit now forms the whitened observation Jacobian directly.
+For initial scaled-state perturbations `dx0`, the discrete trajectory TLM maps
+`dx0` to the sampled outlet-pressure and inlet-flow perturbations. Each sample
+row is multiplied by the square root of its quadrature weight and divided by
+its observation scale, producing
+
+`A = W^(1/2) J`, with `H = A^T A`.
+
+A one-sided Jacobi SVD orthogonalizes the columns of `A` directly instead of
+forming `H`. This avoids squaring the condition number. The example computes
+all state-dimension singular triplets (200 on the standard mesh) and writes
+the complete spectrum, weakest first, to
+`results/short-transient-singular-spectrum.csv` by default. Pass
+`--spectrum-csv PATH` to select another path.
+
+For every triplet `(sigma, u, v)`, the output checks both equations:
+
+- left residual: `rL = A v - sigma u`
+- right residual: `rR = A^T u - sigma v`
+
+`relative_triplet_residual = max(norm(rL), norm(rR)) / sigma` measures
+accuracy relative to that singular value. It becomes very large when `sigma`
+is near zero, even if the triplet is backward accurate at the scale of the
+whole matrix. The sidecar also reports
+`backward_triplet_error = max(norm(rL), norm(rR)) / sigma_max` so those two
+cases are visible separately.
+
+The estimated numerical-rank threshold is
+
+`tau = max(max(m,n) * machine_epsilon, 2 * max_j(backward_triplet_error_j))`.
+
+A mode is marked unresolved when `sigma_j / sigma_max <= tau`. This is an
+explicit, conservative diagnostic threshold based on the measured triplet
+backward errors and the dimension-scaled roundoff floor; it is not a physical
+observability cutoff. Inspect the full spectrum near `tau` for a gap. If there
+is no clear gap, report rank as threshold-dependent rather than as a unique
+property of the data.
+
+Let `e0` be the difference between the recovered initial state and the truth
+state. The code projects it onto the complete unresolved right-singular
+subspace, `e_unres = sum_j(v_j^T e0) v_j` over unresolved modes. The summary
+row reports `norm(e_unres)/norm(e0)` and the sidecar reports each mode's
+individual absolute projection fraction. This aggregate projection is more
+meaningful than interpreting individual vectors in a tightly clustered
+near-null spectrum, where their basis can rotate without changing the
+subspace.
+
+The TLM then propagates `e_unres` along the recovered trajectory. At each
+anchor time it reports the gain
+
+`g(t) = norm(Phi(t,0) e_unres) / norm(e_unres)`.
+
+A gain below one indicates contraction of this component over that interval;
+a gain above one indicates amplification. This is local linearized error
+dynamics. It is distinct from observability: the SVD asks which initial-state
+directions affect the observations, while the TLM gain asks how a chosen state
+error component evolves. The subspace projection and its TLM gain should be
+read together.
+
+### Preliminary result from the three-mode report
+
+The first three singular values were about `1.5e-16`, with ratios to the
+largest around `8e-21`. Their relative triplet residuals were millions, while
+their backward errors were around `1e-14`. These values are below the
+resolution suggested by the matrix-scale residual: they are numerical
+null-space candidates, not individually resolved weak modes. The remaining
+state error projected only `0.00205` onto those three vectors. That is about
+0.205% of its norm, so those three candidates do not explain most of the
+remaining error. The full spectrum and full unresolved-subspace projection
+are needed to determine whether a larger nullspace does.
+
+That run also reported `max_iterations` after one accepted update, so it does
+not characterize a converged least-squares solution. The singular analysis is
+local to the final trajectory of that one-update fit.
+
 ## Further analysis to add
 
 | ASDoLE capability | Follow-on use |
 | --- | --- |
-| `analysis.hpp` and `observations.hpp` | Compute full sensitivity rank and singular values to determine whether end observations identify the initial state. |
 | `covariance.hpp` | Add prior and measurement uncertainty and quantify posterior state uncertainty. |
-| `contraction.hpp` and `regional_contraction.hpp` | Interpret transient amplification and damping of initial-state errors. |
+| `contraction.hpp` and `regional_contraction.hpp` | Compare local transient amplification/damping with the TLM gains for the unresolved subspace. |
 | `interval_dual.hpp` | Bound sensitivities and uncertainty for supported models. |
 
 The next recovery extension should add controlled noise to observation data
-while keeping the same deterministic Newton initial guess. Report sensitivity
-rank and conditioning alongside the noisy-data fit.
+while keeping the same deterministic Newton initial guess. Compare the fitted
+state uncertainty with the deterministic full-spectrum and unresolved-error
+baseline.
 
 The exact second-order pipe derivative path remains limited to the standard
 pure-methane Peng–Robinson EOS and Colebrook friction closure.

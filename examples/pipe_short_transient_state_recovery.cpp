@@ -12,6 +12,8 @@
 #include <array>
 #include <cmath>
 #include <iomanip>
+#include <fstream>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -515,15 +517,23 @@ struct WeakSingularMode {
     double relative_triplet_residual{};
     double backward_triplet_error{};
     double remaining_error_projection{};
+    bool unresolved{};
 };
 
 struct WeakSvdAnalysis {
     bool converged{};
     std::size_t sweeps{};
+    std::size_t numerical_rank{};
+    std::size_t unresolved_dimension{};
     double maximum_column_correlation{std::numeric_limits<double>::quiet_NaN()};
     double right_orthogonality_defect{std::numeric_limits<double>::quiet_NaN()};
-    double projection_onto_reported_modes{};
-    std::array<WeakSingularMode, 3> modes{};
+    double maximum_backward_triplet_error{};
+    double rank_relative_cutoff{};
+    double unresolved_error_projection{};
+    double projection_onto_three_weak_modes{};
+    asdole::Vector unresolved_error_component;
+    std::array<double, anchor_times.size()> unresolved_state_gain{};
+    std::vector<WeakSingularMode> spectrum; // ordered weakest to strongest
 };
 
 long double column_dot(std::span<const double> matrix,
@@ -542,8 +552,8 @@ long double column_dot(std::span<const double> matrix,
 // Direct one-sided Jacobi SVD of the whitened observation Jacobian A = W^(1/2)J.
 // This avoids squaring the condition number by forming J^T W J. Columns of A
 // are obtained from the cached-trajectory TLM; right vectors are accumulated
-// through the Jacobi rotations. The smallest singular triplets are then
-// checked against both A v = sigma u and A^T u = sigma v.
+// through the Jacobi rotations. Every singular triplet is checked against
+// both A v = sigma u and A^T u = sigma v.
 WeakSvdAnalysis analyze_remaining_error_weak_modes(
     const CompositeSensitivity& sensitivity,
     std::span<const double> weights,
@@ -649,12 +659,28 @@ WeakSvdAnalysis analyze_remaining_error_weak_modes(
         return singular_values[lhs] < singular_values[rhs];
     });
     const double sigma_max = singular_values[order.back()];
-    if (!(sigma_max > 0.0) || !std::isfinite(sigma_max)) return result;
+    if (!(sigma_max > 0.0) || !std::isfinite(sigma_max)) {
+        result.spectrum.resize(n);
+        result.unresolved_dimension = n;
+        result.rank_relative_cutoff = static_cast<double>(std::max(m, n)) *
+            std::numeric_limits<double>::epsilon();
+        result.unresolved_error_component.assign(
+            remaining_error.begin(), remaining_error.end());
+        result.unresolved_error_projection = norm(remaining_error) > 0.0 ? 1.0 : 0.0;
+        result.projection_onto_three_weak_modes = result.unresolved_error_projection;
+        for (auto& mode : result.spectrum) {
+            mode.relative_triplet_residual = std::numeric_limits<double>::infinity();
+            mode.unresolved = true;
+        }
+        return result;
+    }
 
     const double error_norm = norm(remaining_error);
-    double projected_error_square = 0.0;
-    const std::size_t reported = std::min(result.modes.size(), n);
-    for (std::size_t mode_index = 0; mode_index < reported; ++mode_index) {
+    result.spectrum.resize(n);
+    double maximum_triplet_backward_error = 0.0;
+    std::vector<asdole::Vector> right_modes;
+    right_modes.reserve(n);
+    for (std::size_t mode_index = 0; mode_index < n; ++mode_index) {
         const std::size_t column = order[mode_index];
         const double sigma = singular_values[column];
         asdole::Vector v(n), av(m, 0.0);
@@ -691,33 +717,70 @@ WeakSvdAnalysis analyze_remaining_error_weak_modes(
         const double left_residual = std::sqrt(static_cast<double>(left_square));
         const double right_residual = std::sqrt(static_cast<double>(right_square));
         const double triplet_residual = std::max(left_residual, right_residual);
+        const double backward_error = triplet_residual / sigma_max;
+        const double error_coefficient = dot(v, remaining_error);
         const double projection = error_norm > 0.0
-            ? std::abs(dot(v, remaining_error)) / error_norm : 0.0;
-        result.modes[mode_index] = {
+            ? std::abs(error_coefficient) / error_norm : 0.0;
+        result.spectrum[mode_index] = {
             sigma,
             sigma / sigma_max,
             left_residual,
             right_residual,
             sigma > 0.0 ? triplet_residual / sigma
                         : std::numeric_limits<double>::infinity(),
-            triplet_residual / sigma_max,
-            projection};
-        projected_error_square += projection * projection;
+            backward_error,
+            projection,
+            false};
+        right_modes.push_back(std::move(v));
+        maximum_triplet_backward_error =
+            std::max(maximum_triplet_backward_error, backward_error);
     }
-    result.projection_onto_reported_modes = std::sqrt(projected_error_square);
+
+    // Normwise backward error gives a scale-aware numerical-rank floor. The
+    // factor of two leaves room for singular-value and triplet residual error;
+    // the dimension-scaled epsilon term is the conventional roundoff floor.
+    const double roundoff_floor = static_cast<double>(std::max(m, n)) *
+        std::numeric_limits<double>::epsilon();
+    result.maximum_backward_triplet_error = maximum_triplet_backward_error;
+    result.rank_relative_cutoff = std::max(
+        roundoff_floor, 2.0 * maximum_triplet_backward_error);
+    result.unresolved_error_component.assign(n, 0.0);
+    for (std::size_t mode_index = 0; mode_index < n; ++mode_index) {
+        auto& mode = result.spectrum[mode_index];
+        mode.unresolved = mode.singular_value_ratio <= result.rank_relative_cutoff;
+        if (mode.unresolved) {
+            ++result.unresolved_dimension;
+            const double coefficient = dot(right_modes[mode_index], remaining_error);
+            for (std::size_t i = 0; i < n; ++i)
+                result.unresolved_error_component[i] += coefficient * right_modes[mode_index][i];
+        } else {
+            ++result.numerical_rank;
+        }
+    }
+    const double unresolved_norm = norm(result.unresolved_error_component);
+    result.unresolved_error_projection = error_norm > 0.0
+        ? unresolved_norm / error_norm : 0.0;
+
+    double three_weak_projection_square = 0.0;
+    for (std::size_t i = 0; i < std::min<std::size_t>(3, n); ++i) {
+        const double coefficient = dot(right_modes[i], remaining_error);
+        three_weak_projection_square += coefficient * coefficient;
+    }
+    result.projection_onto_three_weak_modes = error_norm > 0.0
+        ? std::sqrt(three_weak_projection_square) / error_norm
+        : 0.0;
 
     double orthogonality_defect = 0.0;
+    const std::size_t reported = std::min<std::size_t>(3, n);
     for (std::size_t i = 0; i < reported; ++i) {
         for (std::size_t j = 0; j < reported; ++j) {
-            double product = 0.0;
-            for (std::size_t row = 0; row < n; ++row)
-                product += right_vectors[row * n + order[i]] *
-                           right_vectors[row * n + order[j]];
+            const double product = dot(right_modes[i], right_modes[j]);
             orthogonality_defect = std::max(orthogonality_defect,
                 std::abs(product - (i == j ? 1.0 : 0.0)));
         }
     }
     result.right_orthogonality_defect = orthogonality_defect;
+
     return result;
 }
 
@@ -1049,13 +1112,35 @@ FullHorizonFitResult recover_full_horizon(
     // frozen trajectory. Cache state-dependent Jacobian and Hessian data so
     // each TLM/adjoint direction reuses its EOS and friction derivatives.
     CompositeSensitivity final_sensitivity(model, recovered, samples, true);
-    const auto remaining_error_weak_modes = analyze_remaining_error_weak_modes(
+    auto remaining_error_weak_modes = analyze_remaining_error_weak_modes(
         final_sensitivity, weights, remaining_error);
     std::cerr << "direct one-sided Jacobi SVD converged="
               << (remaining_error_weak_modes.converged ? "yes" : "no")
               << " sweeps=" << remaining_error_weak_modes.sweeps
               << " max column correlation="
-              << remaining_error_weak_modes.maximum_column_correlation << '\n';
+              << remaining_error_weak_modes.maximum_column_correlation
+              << " numerical rank=" << remaining_error_weak_modes.numerical_rank
+              << "/" << model.state_size()
+              << " unresolved dimension=" << remaining_error_weak_modes.unresolved_dimension
+              << " relative cutoff=" << remaining_error_weak_modes.rank_relative_cutoff
+              << '\n';
+    const double unresolved_component_norm =
+        norm(remaining_error_weak_modes.unresolved_error_component);
+    if (unresolved_component_norm > 0.0) {
+        const auto unresolved_tangent = final_sensitivity.apply_with_state_tangents(
+            remaining_error_weak_modes.unresolved_error_component);
+        for (std::size_t i = 0; i < anchor_times.size(); ++i) {
+            const auto found = std::find_if(recovered.times.begin(), recovered.times.end(),
+                [time = anchor_times[i]](double value) {
+                    return std::abs(value - time) <= 1.0e-8;
+                });
+            if (found == recovered.times.end())
+                throw std::runtime_error("unresolved-subspace TLM anchor is absent from run grid");
+            const auto node = static_cast<std::size_t>(found - recovered.times.begin());
+            remaining_error_weak_modes.unresolved_state_gain[i] =
+                norm(unresolved_tangent.state_tangents[node]) / unresolved_component_norm;
+        }
+    }
     const auto remaining_error_observation_tangent =
         final_sensitivity.apply(remaining_error);
     double pressure_tangent_square = 0.0;
@@ -1151,11 +1236,20 @@ int main(int argc, char** argv)
 {
     try {
         std::size_t cells = 100;
-        if (argc == 3 && std::string(argv[1]) == "--cells")
-            cells = static_cast<std::size_t>(std::stoul(argv[2]));
-        else if (argc != 1)
-            throw std::invalid_argument(
-                "usage: pipe_short_transient_state_recovery [--cells N]");
+        std::filesystem::path spectrum_path =
+            "results/short-transient-singular-spectrum.csv";
+        for (int arg = 1; arg < argc; ++arg) {
+            const std::string option = argv[arg];
+            if (option == "--cells" && arg + 1 < argc) {
+                cells = static_cast<std::size_t>(std::stoul(argv[++arg]));
+            } else if (option == "--spectrum-csv" && arg + 1 < argc) {
+                spectrum_path = argv[++arg];
+            } else {
+                throw std::invalid_argument(
+                    "usage: pipe_short_transient_state_recovery [--cells N] "
+                    "[--spectrum-csv PATH]");
+            }
+        }
 
         pipe_state::Configuration configuration;
         configuration.cells = cells;
@@ -1213,6 +1307,11 @@ int main(int argc, char** argv)
                      "remaining_error_pressure_cosine,remaining_error_flow_cosine,"
                      "svd_converged,svd_jacobi_sweeps,svd_max_column_correlation,"
                      "svd_weak_right_orthogonality_defect,"
+                     "svd_numerical_rank,svd_unresolved_dimension,svd_rank_relative_cutoff,"
+                     "svd_max_triplet_backward_error,"
+                     "remaining_error_projection_onto_unresolved_subspace,"
+                     "unresolved_error_state_gain_150s,unresolved_error_state_gain_300s,"
+                     "unresolved_error_state_gain_450s,unresolved_error_state_gain_600s,"
                      "remaining_error_projection_onto_three_weak_right_singular_vectors,"
                      "weak_mode_1_sigma,weak_mode_1_sigma_ratio,"
                      "weak_mode_1_left_residual_norm,weak_mode_1_right_residual_norm,"
@@ -1261,8 +1360,19 @@ int main(int argc, char** argv)
                   << fit.remaining_error_weak_modes.sweeps << ','
                   << fit.remaining_error_weak_modes.maximum_column_correlation << ','
                   << fit.remaining_error_weak_modes.right_orthogonality_defect << ','
-                  << fit.remaining_error_weak_modes.projection_onto_reported_modes;
-        for (const auto& mode : fit.remaining_error_weak_modes.modes)
+                  << fit.remaining_error_weak_modes.numerical_rank << ','
+                  << fit.remaining_error_weak_modes.unresolved_dimension << ','
+                  << fit.remaining_error_weak_modes.rank_relative_cutoff << ','
+                  << fit.remaining_error_weak_modes.maximum_backward_triplet_error << ','
+                  << fit.remaining_error_weak_modes.unresolved_error_projection << ','
+                  << fit.remaining_error_weak_modes.unresolved_state_gain[0] << ','
+                  << fit.remaining_error_weak_modes.unresolved_state_gain[1] << ','
+                  << fit.remaining_error_weak_modes.unresolved_state_gain[2] << ','
+                  << fit.remaining_error_weak_modes.unresolved_state_gain[3] << ','
+                  << fit.remaining_error_weak_modes.projection_onto_three_weak_modes;
+        for (std::size_t i = 0; i < std::min<std::size_t>(3,
+                 fit.remaining_error_weak_modes.spectrum.size()); ++i) {
+            const auto& mode = fit.remaining_error_weak_modes.spectrum[i];
             std::cout << ',' << mode.singular_value
                       << ',' << mode.singular_value_ratio
                       << ',' << mode.left_residual_norm
@@ -1270,7 +1380,33 @@ int main(int argc, char** argv)
                       << ',' << mode.relative_triplet_residual
                       << ',' << mode.backward_triplet_error
                       << ',' << mode.remaining_error_projection;
+        }
         std::cout << '\n';
+        if (!spectrum_path.parent_path().empty())
+            std::filesystem::create_directories(spectrum_path.parent_path());
+        std::ofstream spectrum_file(spectrum_path);
+        if (!spectrum_file)
+            throw std::runtime_error("could not open singular-spectrum output: " +
+                                     spectrum_path.string());
+        spectrum_file << std::setprecision(17)
+                      << "weak_to_strong_index,sigma,sigma_ratio,left_residual_norm,"
+                         "right_residual_norm,relative_triplet_residual,"
+                         "backward_triplet_error,remaining_error_projection,unresolved\n";
+        for (std::size_t i = 0; i < fit.remaining_error_weak_modes.spectrum.size(); ++i) {
+            const auto& mode = fit.remaining_error_weak_modes.spectrum[i];
+            spectrum_file << i + 1 << ',' << mode.singular_value << ','
+                          << mode.singular_value_ratio << ',' << mode.left_residual_norm << ','
+                          << mode.right_residual_norm << ','
+                          << mode.relative_triplet_residual << ','
+                          << mode.backward_triplet_error << ','
+                          << mode.remaining_error_projection << ','
+                          << (mode.unresolved ? 1 : 0) << '\n';
+        }
+        if (!spectrum_file)
+            throw std::runtime_error("failed while writing singular-spectrum output: " +
+                                     spectrum_path.string());
+        std::cerr << "full singular spectrum written to "
+                  << spectrum_path.string() << '\n';
         if (!passed)
             throw std::runtime_error(
                 "transient update failed to improve the objective or derivative checks");
