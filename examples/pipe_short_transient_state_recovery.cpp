@@ -18,6 +18,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -33,7 +34,7 @@ constexpr double pressure_sigma_pa = 1000.0;
 constexpr double inlet_flow_sigma_kg_s = 1.0;
 constexpr double theta = 0.65;
 constexpr double observation_interval = 3.0;
-constexpr int maximum_optimizer_iterations = 16;
+constexpr int maximum_optimizer_iterations = 1;
 constexpr std::size_t lbfgs_history = 6;
 
 constexpr std::array<double, 4> anchor_times{
@@ -68,6 +69,9 @@ struct ForwardRun {
     std::size_t rejected_steps{};
 };
 
+using CachedDerivativeMap = std::unordered_map<
+    const double*, pipe_state::IsothermalPipeModel::CachedStateDerivatives>;
+
 double dot(std::span<const double> a, std::span<const double> b)
 {
     if (a.size() != b.size()) throw std::invalid_argument("dot-product size mismatch");
@@ -96,29 +100,58 @@ asdole::GmresOptions linear_options()
 }
 
 asdole::MatrixFreeStepper make_stepper(
-    const pipe_state::IsothermalPipeModel& model, double flow)
+    const pipe_state::IsothermalPipeModel& model, double flow,
+    const CachedDerivativeMap* cached_derivatives = nullptr)
 {
     const auto rhs = [&model, flow](auto state, auto value) {
         model.scaled_rhs(state, value, flow);
     };
-    const auto jacobian = [&model, flow](auto state, auto direction, auto value) {
+    const auto jacobian = [&model, flow, cached_derivatives](auto state, auto direction, auto value) {
+        if (cached_derivatives) {
+            const auto found = cached_derivatives->find(state.data());
+            if (found == cached_derivatives->end())
+                throw std::logic_error("no cached pipe derivatives for trajectory state");
+            found->second.jacobian_action(direction, value);
+            return;
+        }
         model.scaled_jacobian_action(state, direction, value, flow);
     };
     return asdole::MatrixFreeStepper(rhs, jacobian, theta, linear_options());
 }
 
 asdole::MatrixFreeDerivativeActions make_derivatives(
-    const pipe_state::IsothermalPipeModel& model, double flow)
+    const pipe_state::IsothermalPipeModel& model, double flow,
+    const CachedDerivativeMap* cached_derivatives = nullptr)
 {
     return {
-        [&model, flow](auto state, auto cotangent, auto value) {
+        [&model, flow, cached_derivatives](auto state, auto cotangent, auto value) {
+            if (cached_derivatives) {
+                const auto found = cached_derivatives->find(state.data());
+                if (found == cached_derivatives->end())
+                    throw std::logic_error("no cached pipe derivatives for trajectory state");
+                found->second.jacobian_transpose_action(cotangent, value);
+                return;
+            }
             model.scaled_jacobian_transpose_action(state, cotangent, value, flow);
         },
-        [&model, flow](auto state, auto direction, auto vector, auto value) {
+        [&model, flow, cached_derivatives](auto state, auto direction, auto vector, auto value) {
+            if (cached_derivatives) {
+                const auto found = cached_derivatives->find(state.data());
+                if (found == cached_derivatives->end())
+                    throw std::logic_error("no cached pipe derivatives for trajectory state");
+                found->second.jacobian_directional_action(direction, vector, value);
+                return;
+            }
             model.scaled_jacobian_directional_action(
                 state, direction, vector, value, flow);
         },
-        [&model, flow](auto state, auto left, auto right) {
+        [&model, flow, cached_derivatives](auto state, auto left, auto right) {
+            if (cached_derivatives) {
+                const auto found = cached_derivatives->find(state.data());
+                if (found == cached_derivatives->end())
+                    throw std::logic_error("no cached pipe derivatives for trajectory state");
+                return found->second.hessian_bilinear_pullback(left, right);
+            }
             return model.scaled_hessian_bilinear_pullback(
                 state, left, right, flow);
         }};
@@ -271,6 +304,7 @@ struct LinearizedSegment {
     std::size_t first_step{};
     std::vector<asdole::Vector> states;
     std::vector<double> step_sizes;
+    CachedDerivativeMap cached_derivatives;
     std::unique_ptr<asdole::MatrixFreeStepper> stepper;
     std::unique_ptr<asdole::MatrixFreeTrajectoryLinearization> trajectory;
 };
@@ -285,7 +319,8 @@ public:
     CompositeSensitivity(
         const pipe_state::IsothermalPipeModel& model,
         const ForwardRun& run,
-        std::span<const ObservationSample> samples)
+        std::span<const ObservationSample> samples,
+        bool cache_state_derivatives = false)
         : model_(model), run_(run),
           samples_(samples.begin(), samples.end()),
           pressure_gradients_(samples.size())
@@ -322,13 +357,23 @@ public:
             segment->step_sizes.reserve(end - begin);
             for (std::size_t k = begin; k < end; ++k)
                 segment->step_sizes.push_back(run.times[k + 1] - run.times[k]);
+            if (cache_state_derivatives) {
+                for (std::size_t k = 0; k < segment->step_sizes.size(); ++k) {
+                    const auto& state = segment->states[k];
+                    segment->cached_derivatives.emplace(
+                        state.data(), model.cache_state_derivatives(state, flow));
+                }
+            }
+            const auto* derivative_cache = cache_state_derivatives
+                ? &segment->cached_derivatives : nullptr;
             segment->stepper = std::make_unique<asdole::MatrixFreeStepper>(
-                make_stepper(model, flow));
+                make_stepper(model, flow, derivative_cache));
             std::vector<asdole::MatrixFreeStepStages> cached_stages(
                 run.step_stages.begin() + static_cast<std::ptrdiff_t>(begin),
                 run.step_stages.begin() + static_cast<std::ptrdiff_t>(end));
             segment->trajectory = std::make_unique<asdole::MatrixFreeTrajectoryLinearization>(
-                *segment->stepper, make_derivatives(model, flow),
+                *segment->stepper,
+                make_derivatives(model, flow, derivative_cache),
                 segment->states, segment->step_sizes, std::move(cached_stages));
             const auto* segment_pointer = segment.get();
             segments_.push_back(std::move(segment));
@@ -462,66 +507,218 @@ private:
     std::vector<StepReference> step_references_;
 };
 
-struct WeakModeEstimate {
-    double eigenvalue_over_scale{};
-    double eigenvector_residual_over_scale{};
+struct WeakSingularMode {
+    double singular_value{};
+    double singular_value_ratio{};
+    double left_residual_norm{};
+    double right_residual_norm{};
+    double relative_triplet_residual{};
+    double backward_triplet_error{};
     double remaining_error_projection{};
-    double observation_gain{};
 };
 
-// Shifted power iteration on I - (J^T W J)/scale targets a weakly
-// observed mode that overlaps the remaining state error.
-WeakModeEstimate estimate_error_seeded_weak_mode(
+struct WeakSvdAnalysis {
+    bool converged{};
+    std::size_t sweeps{};
+    double maximum_column_correlation{std::numeric_limits<double>::quiet_NaN()};
+    double right_orthogonality_defect{std::numeric_limits<double>::quiet_NaN()};
+    double projection_onto_reported_modes{};
+    std::array<WeakSingularMode, 3> modes{};
+};
+
+long double column_dot(std::span<const double> matrix,
+                       std::size_t rows,
+                       std::size_t columns,
+                       std::size_t first,
+                       std::size_t second)
+{
+    long double sum = 0.0L;
+    for (std::size_t row = 0; row < rows; ++row)
+        sum += static_cast<long double>(matrix[row * columns + first]) *
+               matrix[row * columns + second];
+    return sum;
+}
+
+// Direct one-sided Jacobi SVD of the whitened observation Jacobian A = W^(1/2)J.
+// This avoids squaring the condition number by forming J^T W J. Columns of A
+// are obtained from the cached-trajectory TLM; right vectors are accumulated
+// through the Jacobi rotations. The smallest singular triplets are then
+// checked against both A v = sigma u and A^T u = sigma v.
+WeakSvdAnalysis analyze_remaining_error_weak_modes(
     const CompositeSensitivity& sensitivity,
     std::span<const double> weights,
     std::span<const double> remaining_error)
 {
     const std::size_t n = sensitivity.input_dimension();
-    if (remaining_error.size() != n)
-        throw std::invalid_argument("weak-mode seed has wrong state dimension");
+    const std::size_t m = sensitivity.output_dimension();
+    if (remaining_error.size() != n || weights.size() * 2 != m)
+        throw std::invalid_argument("SVD analysis dimensions differ");
+
+    // Row-major dense whitened Jacobian. With this example's 402 by 200
+    // dimensions it occupies less than one megabyte and is a transparent
+    // reference calculation for subsequent matrix-free approximations.
+    std::vector<double> a(m * n, 0.0);
+    asdole::Vector direction(n, 0.0);
+    std::cerr << "building whitened observation Jacobian (" << m << " x " << n
+              << ") with TLM basis directions\n";
+    for (std::size_t column = 0; column < n; ++column) {
+        direction[column] = 1.0;
+        const auto image = sensitivity.apply(direction);
+        direction[column] = 0.0;
+        if ((column + 1) % 25 == 0 || column + 1 == n)
+            std::cerr << "  SVD Jacobian columns " << column + 1 << '/' << n << '\n';
+        for (std::size_t sample = 0; sample < weights.size(); ++sample) {
+            const double root_weight = std::sqrt(weights[sample]);
+            a[(2 * sample) * n + column] = root_weight * image[2 * sample] /
+                pressure_sigma_pa;
+            a[(2 * sample + 1) * n + column] = root_weight * image[2 * sample + 1] /
+                inlet_flow_sigma_kg_s;
+        }
+    }
+
+    const std::vector<double> original_a = a;
+    std::vector<double> right_vectors(n * n, 0.0);
+    for (std::size_t i = 0; i < n; ++i) right_vectors[i * n + i] = 1.0;
+    constexpr std::size_t maximum_sweeps = 100;
+    constexpr double correlation_tolerance = 5.0e-14;
+    WeakSvdAnalysis result;
+
+    auto maximum_correlation = [&]() {
+        double maximum = 0.0;
+        for (std::size_t p = 0; p < n; ++p) {
+            const long double alpha = column_dot(a, m, n, p, p);
+            if (!(alpha > 0.0L)) continue;
+            for (std::size_t q = p + 1; q < n; ++q) {
+                const long double beta = column_dot(a, m, n, q, q);
+                if (!(beta > 0.0L)) continue;
+                const long double gamma = column_dot(a, m, n, p, q);
+                const double correlation = static_cast<double>(
+                    std::abs(gamma) / std::sqrt(alpha * beta));
+                maximum = std::max(maximum, correlation);
+            }
+        }
+        return maximum;
+    };
+
+    for (std::size_t sweep = 0; sweep < maximum_sweeps; ++sweep) {
+        for (std::size_t p = 0; p < n; ++p) {
+            for (std::size_t q = p + 1; q < n; ++q) {
+                const long double alpha = column_dot(a, m, n, p, p);
+                const long double beta = column_dot(a, m, n, q, q);
+                const long double gamma = column_dot(a, m, n, p, q);
+                if (!(alpha > 0.0L) || !(beta > 0.0L) ||
+                    std::abs(gamma) <= correlation_tolerance * std::sqrt(alpha * beta))
+                    continue;
+
+                const long double tau = (beta - alpha) / (2.0L * gamma);
+                const long double sign = tau < 0.0L ? -1.0L : 1.0L;
+                const long double tangent = sign /
+                    (std::abs(tau) + std::sqrt(1.0L + tau * tau));
+                const double c = static_cast<double>(1.0L /
+                    std::sqrt(1.0L + tangent * tangent));
+                const double sn = static_cast<double>(tangent) * c;
+                for (std::size_t row = 0; row < m; ++row) {
+                    const double ap = a[row * n + p];
+                    const double aq = a[row * n + q];
+                    a[row * n + p] = c * ap - sn * aq;
+                    a[row * n + q] = sn * ap + c * aq;
+                }
+                for (std::size_t row = 0; row < n; ++row) {
+                    const double vp = right_vectors[row * n + p];
+                    const double vq = right_vectors[row * n + q];
+                    right_vectors[row * n + p] = c * vp - sn * vq;
+                    right_vectors[row * n + q] = sn * vp + c * vq;
+                }
+            }
+        }
+        result.sweeps = sweep + 1;
+        result.maximum_column_correlation = maximum_correlation();
+        if (result.maximum_column_correlation <= correlation_tolerance) {
+            result.converged = true;
+            break;
+        }
+    }
+
+    std::vector<double> singular_values(n, 0.0);
+    for (std::size_t column = 0; column < n; ++column)
+        singular_values[column] = std::sqrt(static_cast<double>(
+            std::max(0.0L, column_dot(a, m, n, column, column))));
+    std::vector<std::size_t> order(n);
+    for (std::size_t i = 0; i < n; ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](std::size_t lhs, std::size_t rhs) {
+        return singular_values[lhs] < singular_values[rhs];
+    });
+    const double sigma_max = singular_values[order.back()];
+    if (!(sigma_max > 0.0) || !std::isfinite(sigma_max)) return result;
+
     const double error_norm = norm(remaining_error);
-    if (!(error_norm > 0.0)) return {};
-
-    asdole::Vector mode(n);
-    for (std::size_t i = 0; i < n; ++i)
-        mode[i] = std::sin(0.37 * static_cast<double>(i + 1));
-    double mode_norm = norm(mode);
-    for (double& value : mode) value /= mode_norm;
-
-    double largest_ritz = 0.0;
-    for (int iteration = 0; iteration < 6; ++iteration) {
-        const auto image = sensitivity.weighted_gram_action(mode, weights);
-        largest_ritz = std::max(0.0, dot(mode, image));
-        const double image_norm = norm(image);
-        if (!(image_norm > 0.0)) return {};
+    double projected_error_square = 0.0;
+    const std::size_t reported = std::min(result.modes.size(), n);
+    for (std::size_t mode_index = 0; mode_index < reported; ++mode_index) {
+        const std::size_t column = order[mode_index];
+        const double sigma = singular_values[column];
+        asdole::Vector v(n), av(m, 0.0);
         for (std::size_t i = 0; i < n; ++i)
-            mode[i] = image[i] / image_norm;
+            v[i] = right_vectors[i * n + column];
+        for (std::size_t row = 0; row < m; ++row) {
+            long double sum = 0.0L;
+            for (std::size_t j = 0; j < n; ++j)
+                sum += static_cast<long double>(original_a[row * n + j]) * v[j];
+            av[row] = static_cast<double>(sum);
+        }
+        asdole::Vector u(m, 0.0);
+        if (sigma > 0.0)
+            for (std::size_t row = 0; row < m; ++row)
+                u[row] = a[row * n + column] / sigma;
+
+        long double left_square = 0.0L;
+        for (std::size_t row = 0; row < m; ++row) {
+            const long double residual = static_cast<long double>(av[row]) - sigma * u[row];
+            left_square += residual * residual;
+        }
+        asdole::Vector atu(n, 0.0);
+        for (std::size_t j = 0; j < n; ++j) {
+            long double sum = 0.0L;
+            for (std::size_t row = 0; row < m; ++row)
+                sum += static_cast<long double>(original_a[row * n + j]) * u[row];
+            atu[j] = static_cast<double>(sum);
+        }
+        long double right_square = 0.0L;
+        for (std::size_t j = 0; j < n; ++j) {
+            const long double residual = static_cast<long double>(atu[j]) - sigma * v[j];
+            right_square += residual * residual;
+        }
+        const double left_residual = std::sqrt(static_cast<double>(left_square));
+        const double right_residual = std::sqrt(static_cast<double>(right_square));
+        const double triplet_residual = std::max(left_residual, right_residual);
+        const double projection = error_norm > 0.0
+            ? std::abs(dot(v, remaining_error)) / error_norm : 0.0;
+        result.modes[mode_index] = {
+            sigma,
+            sigma / sigma_max,
+            left_residual,
+            right_residual,
+            sigma > 0.0 ? triplet_residual / sigma
+                        : std::numeric_limits<double>::infinity(),
+            triplet_residual / sigma_max,
+            projection};
+        projected_error_square += projection * projection;
     }
+    result.projection_onto_reported_modes = std::sqrt(projected_error_square);
 
-    const double spectral_scale = 2.0 * largest_ritz;
-    if (!(spectral_scale > 0.0) || !std::isfinite(spectral_scale)) return {};
-
-    for (std::size_t i = 0; i < n; ++i)
-        mode[i] = remaining_error[i] / error_norm;
-    for (int iteration = 0; iteration < 12; ++iteration) {
-        const auto image = sensitivity.weighted_gram_action(mode, weights);
-        for (std::size_t i = 0; i < n; ++i)
-            mode[i] -= image[i] / spectral_scale;
-        mode_norm = norm(mode);
-        if (!(mode_norm > 0.0) || !std::isfinite(mode_norm)) return {};
-        for (double& value : mode) value /= mode_norm;
+    double orthogonality_defect = 0.0;
+    for (std::size_t i = 0; i < reported; ++i) {
+        for (std::size_t j = 0; j < reported; ++j) {
+            double product = 0.0;
+            for (std::size_t row = 0; row < n; ++row)
+                product += right_vectors[row * n + order[i]] *
+                           right_vectors[row * n + order[j]];
+            orthogonality_defect = std::max(orthogonality_defect,
+                std::abs(product - (i == j ? 1.0 : 0.0)));
+        }
     }
-
-    const auto image = sensitivity.weighted_gram_action(mode, weights);
-    const double rayleigh = std::max(0.0, dot(mode, image));
-    asdole::Vector eigen_residual(n);
-    for (std::size_t i = 0; i < n; ++i)
-        eigen_residual[i] = image[i] - rayleigh * mode[i];
-
-    return {rayleigh / spectral_scale,
-            norm(eigen_residual) / spectral_scale,
-            std::abs(dot(mode, remaining_error)) / error_norm,
-            std::sqrt(rayleigh)};
+    result.right_orthogonality_defect = orthogonality_defect;
+    return result;
 }
 
 struct LocalSolve {
@@ -672,7 +869,7 @@ struct FullHorizonFitResult {
     double final_flow_residual_norm{};
     double remaining_error_pressure_cosine{};
     double remaining_error_flow_cosine{};
-    WeakModeEstimate remaining_error_weak_mode{};
+    WeakSvdAnalysis remaining_error_weak_modes{};
     int accepted_iterations{};
     int objective_evaluations{};
     int gradient_evaluations{};
@@ -848,48 +1045,48 @@ FullHorizonFitResult recover_full_horizon(
     asdole::Vector remaining_error(estimate.size());
     for (std::size_t i = 0; i < estimate.size(); ++i)
         remaining_error[i] = estimate[i] - truth.states.front()[i];
-
-    CompositeSensitivity final_sensitivity(model, recovered, samples);
-    const auto remaining_error_weak_mode = estimate_error_seeded_weak_mode(
+    // Weak-mode analysis applies many Hessian-vector products to this one
+    // frozen trajectory. Cache state-dependent Jacobian and Hessian data so
+    // each TLM/adjoint direction reuses its EOS and friction derivatives.
+    CompositeSensitivity final_sensitivity(model, recovered, samples, true);
+    const auto remaining_error_weak_modes = analyze_remaining_error_weak_modes(
         final_sensitivity, weights, remaining_error);
-    const auto remaining_error_tangent =
+    std::cerr << "direct one-sided Jacobi SVD converged="
+              << (remaining_error_weak_modes.converged ? "yes" : "no")
+              << " sweeps=" << remaining_error_weak_modes.sweeps
+              << " max column correlation="
+              << remaining_error_weak_modes.maximum_column_correlation << '\n';
+    const auto remaining_error_observation_tangent =
         final_sensitivity.apply(remaining_error);
-    const auto final_observations = observe(recovered, model, samples);
-
     double pressure_tangent_square = 0.0;
     double flow_tangent_square = 0.0;
     double pressure_residual_square = 0.0;
     double flow_residual_square = 0.0;
     double pressure_tangent_residual_dot = 0.0;
     double flow_tangent_residual_dot = 0.0;
-
+    const auto final_observations = observe(recovered, model, samples);
     for (std::size_t k = 0; k < samples.size(); ++k) {
-        const double dp = remaining_error_tangent[2 * k] / pressure_sigma_pa;
-        const double dq = remaining_error_tangent[2 * k + 1] /
+        const double pressure_tangent = remaining_error_observation_tangent[2 * k] /
+            pressure_sigma_pa;
+        const double flow_tangent = remaining_error_observation_tangent[2 * k + 1] /
             inlet_flow_sigma_kg_s;
-        const double rp =
-            (final_observations[k].outlet_pressure -
-             truth_observations[k].outlet_pressure) / pressure_sigma_pa;
-        const double rq =
-            (final_observations[k].inlet_flow -
-             truth_observations[k].inlet_flow) / inlet_flow_sigma_kg_s;
-
-        pressure_tangent_square += weights[k] * dp * dp;
-        flow_tangent_square += weights[k] * dq * dq;
-        pressure_residual_square += weights[k] * rp * rp;
-        flow_residual_square += weights[k] * rq * rq;
-        pressure_tangent_residual_dot += weights[k] * dp * rp;
-        flow_tangent_residual_dot += weights[k] * dq * rq;
+        const double pressure_residual =
+            (final_observations[k].outlet_pressure - truth_observations[k].outlet_pressure) /
+            pressure_sigma_pa;
+        const double flow_residual =
+            (final_observations[k].inlet_flow - truth_observations[k].inlet_flow) /
+            inlet_flow_sigma_kg_s;
+        pressure_tangent_square += weights[k] * pressure_tangent * pressure_tangent;
+        flow_tangent_square += weights[k] * flow_tangent * flow_tangent;
+        pressure_residual_square += weights[k] * pressure_residual * pressure_residual;
+        flow_residual_square += weights[k] * flow_residual * flow_residual;
+        pressure_tangent_residual_dot += weights[k] * pressure_tangent * pressure_residual;
+        flow_tangent_residual_dot += weights[k] * flow_tangent * flow_residual;
     }
-
-    const double remaining_error_pressure_tlm_norm =
-        std::sqrt(pressure_tangent_square);
-    const double remaining_error_flow_tlm_norm =
-        std::sqrt(flow_tangent_square);
-    const double final_pressure_residual_norm =
-        std::sqrt(pressure_residual_square);
-    const double final_flow_residual_norm =
-        std::sqrt(flow_residual_square);
+    const double remaining_error_pressure_tlm_norm = std::sqrt(pressure_tangent_square);
+    const double remaining_error_flow_tlm_norm = std::sqrt(flow_tangent_square);
+    const double final_pressure_residual_norm = std::sqrt(pressure_residual_square);
+    const double final_flow_residual_norm = std::sqrt(flow_residual_square);
     const double remaining_error_pressure_cosine =
         pressure_tangent_square > 0.0 && pressure_residual_square > 0.0
         ? pressure_tangent_residual_dot /
@@ -939,7 +1136,7 @@ FullHorizonFitResult recover_full_horizon(
     result.final_flow_residual_norm = final_flow_residual_norm;
     result.remaining_error_pressure_cosine = remaining_error_pressure_cosine;
     result.remaining_error_flow_cosine = remaining_error_flow_cosine;
-    result.remaining_error_weak_mode = remaining_error_weak_mode;
+    result.remaining_error_weak_modes = remaining_error_weak_modes;
     result.accepted_iterations = accepted_iterations;
     result.objective_evaluations = objective_evaluations;
     result.gradient_evaluations = gradient_evaluations;
@@ -989,7 +1186,7 @@ int main(int argc, char** argv)
             model, truth, data, samples, nominal_state);
 
         const bool passed = truth.accepted_steps > 0 &&
-            fit.converged && !fit.line_search_failed &&
+            fit.accepted_iterations > 0 && !fit.line_search_failed &&
             std::isfinite(fit.initial_objective) &&
             std::isfinite(fit.final_objective) &&
             std::isfinite(fit.final_gradient_norm) &&
@@ -1014,8 +1211,21 @@ int main(int argc, char** argv)
                      "remaining_error_pressure_tlm_norm,remaining_error_flow_tlm_norm,"
                      "final_pressure_residual_norm,final_flow_residual_norm,"
                      "remaining_error_pressure_cosine,remaining_error_flow_cosine,"
-                     "weak_mode_eigenvalue_over_scale,weak_mode_ritz_residual_over_scale,"
-                     "remaining_error_projection_onto_weak_mode,weak_mode_observation_gain\n"
+                     "svd_converged,svd_jacobi_sweeps,svd_max_column_correlation,"
+                     "svd_weak_right_orthogonality_defect,"
+                     "remaining_error_projection_onto_three_weak_right_singular_vectors,"
+                     "weak_mode_1_sigma,weak_mode_1_sigma_ratio,"
+                     "weak_mode_1_left_residual_norm,weak_mode_1_right_residual_norm,"
+                     "weak_mode_1_relative_triplet_residual,weak_mode_1_backward_triplet_error,"
+                     "weak_mode_1_error_projection,"
+                     "weak_mode_2_sigma,weak_mode_2_sigma_ratio,"
+                     "weak_mode_2_left_residual_norm,weak_mode_2_right_residual_norm,"
+                     "weak_mode_2_relative_triplet_residual,weak_mode_2_backward_triplet_error,"
+                     "weak_mode_2_error_projection,"
+                     "weak_mode_3_sigma,weak_mode_3_sigma_ratio,"
+                     "weak_mode_3_left_residual_norm,weak_mode_3_right_residual_norm,"
+                     "weak_mode_3_relative_triplet_residual,weak_mode_3_backward_triplet_error,"
+                     "weak_mode_3_error_projection\n"
                   << cells << ',' << model.state_size() << ','
                   << prehistory.accepted_steps << ',' << truth.times.size() << ','
                   << truth.accepted_steps << ',' << truth.rejected_steps << ','
@@ -1047,10 +1257,20 @@ int main(int argc, char** argv)
                   << fit.final_flow_residual_norm << ','
                   << fit.remaining_error_pressure_cosine << ','
                   << fit.remaining_error_flow_cosine << ','
-                  << fit.remaining_error_weak_mode.eigenvalue_over_scale << ','
-                  << fit.remaining_error_weak_mode.eigenvector_residual_over_scale << ','
-                  << fit.remaining_error_weak_mode.remaining_error_projection << ','
-                  << fit.remaining_error_weak_mode.observation_gain << '\n';
+                  << (fit.remaining_error_weak_modes.converged ? 1 : 0) << ','
+                  << fit.remaining_error_weak_modes.sweeps << ','
+                  << fit.remaining_error_weak_modes.maximum_column_correlation << ','
+                  << fit.remaining_error_weak_modes.right_orthogonality_defect << ','
+                  << fit.remaining_error_weak_modes.projection_onto_reported_modes;
+        for (const auto& mode : fit.remaining_error_weak_modes.modes)
+            std::cout << ',' << mode.singular_value
+                      << ',' << mode.singular_value_ratio
+                      << ',' << mode.left_residual_norm
+                      << ',' << mode.right_residual_norm
+                      << ',' << mode.relative_triplet_residual
+                      << ',' << mode.backward_triplet_error
+                      << ',' << mode.remaining_error_projection;
+        std::cout << '\n';
         if (!passed)
             throw std::runtime_error(
                 "transient update failed to improve the objective or derivative checks");

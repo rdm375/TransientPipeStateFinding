@@ -198,6 +198,13 @@ LocalHessian face_hessian(const Configuration& c, std::size_t face, double flow,
 
 } // namespace
 
+struct IsothermalPipeModel::CachedStateDerivatives::Data {
+    std::size_t cells{};
+    std::vector<double> state_scales;
+    std::vector<FaceGradient> face_gradients;
+    std::vector<LocalHessian> face_hessians;
+};
+
 double Configuration::area() const
 {
     return std::numbers::pi * diameter * diameter / 4.0;
@@ -363,6 +370,50 @@ void IsothermalPipeModel::decode_thermo(
         const double pressure = 0.5 * (nodal[face].pressure + nodal[face + 1].pressure);
         faces[face] = at_pressure(pressure);
     }
+}
+
+IsothermalPipeModel::CachedStateDerivatives
+IsothermalPipeModel::cache_state_derivatives(
+    std::span<const double> scaled_state,
+    double outlet_mass_flow) const
+{
+    check_state(scaled_state);
+    if (!dynamic_cast<const thermomodel::PengRobinson*>(&eos_))
+        throw std::logic_error("exact pipe Hessian actions currently require Peng-Robinson");
+    require_finite(outlet_mass_flow, "outlet mass flow");
+
+    const std::size_t n = config_.cells;
+    const auto physical = unscale_state(scaled_state);
+    std::vector<ThermoPoint> nodal, faces;
+    decode_thermo(physical, nodal, faces);
+
+    auto data = std::make_shared<CachedStateDerivatives::Data>();
+    data->cells = n;
+    data->state_scales = state_scales_;
+    data->face_gradients.resize(n);
+    data->face_hessians.resize(n);
+    for (std::size_t face = 0; face < n; ++face) {
+        const double left_a = face == 0 ? 0.0 :
+            1.0 / (config_.control_volume(face) * nodal[face].drho_dp);
+        const double right_a =
+            1.0 / (config_.control_volume(face + 1) * nodal[face + 1].drho_dp);
+        const double left_b = face == 0 ? 0.0 :
+            -nodal[face].d2rho_dp2 /
+                (config_.control_volume(face) * config_.control_volume(face) *
+                 nodal[face].drho_dp * nodal[face].drho_dp * nodal[face].drho_dp);
+        const double right_b = -nodal[face + 1].d2rho_dp2 /
+            (config_.control_volume(face + 1) * config_.control_volume(face + 1) *
+             nodal[face + 1].drho_dp * nodal[face + 1].drho_dp *
+             nodal[face + 1].drho_dp);
+        data->face_gradients[face] = face_gradient(
+            config_, face, physical[n + face], faces[face].density,
+            faces[face].drho_dp, left_a, right_a);
+        data->face_hessians[face] = face_hessian(
+            config_, face, physical[n + face], faces[face].density,
+            faces[face].drho_dp, faces[face].d2rho_dp2,
+            left_a, left_b, right_a, right_b);
+    }
+    return CachedStateDerivatives(std::move(data));
 }
 
 PressureFlowState IsothermalPipeModel::decode(std::span<const double> state) const
@@ -590,6 +641,139 @@ void IsothermalPipeModel::scaled_jacobian_transpose_action(
         scaled_result[face] += cot * grad.right_mass * state_scales_[face];
         scaled_result[n + face] += cot * grad.flow * state_scales_[n + face];
     }
+}
+
+void IsothermalPipeModel::CachedStateDerivatives::jacobian_action(
+    std::span<const double> scaled_direction,
+    std::span<double> scaled_result) const
+{
+    if (!data_) throw std::logic_error("cached pipe derivatives are empty");
+    const std::size_t n = data_->cells;
+    const std::size_t dimension = 2 * n;
+    if (scaled_direction.size() != dimension || scaled_result.size() != dimension)
+        throw std::invalid_argument("cached pipe Jacobian action dimensions differ");
+    std::fill(scaled_result.begin(), scaled_result.end(), 0.0);
+
+    for (std::size_t node = 1; node < n; ++node) {
+        const std::size_t row = node - 1;
+        scaled_result[row] = (
+            scaled_direction[n + node - 1] * data_->state_scales[n + node - 1] -
+            scaled_direction[n + node] * data_->state_scales[n + node]) /
+            data_->state_scales[row];
+    }
+    scaled_result[n - 1] = scaled_direction[2 * n - 1] *
+        data_->state_scales[2 * n - 1] / data_->state_scales[n - 1];
+
+    for (std::size_t face = 0; face < n; ++face) {
+        const auto& grad = data_->face_gradients[face];
+        double action = grad.right_mass * scaled_direction[face] *
+            data_->state_scales[face] + grad.flow * scaled_direction[n + face] *
+            data_->state_scales[n + face];
+        if (face > 0)
+            action += grad.left_mass * scaled_direction[face - 1] *
+                data_->state_scales[face - 1];
+        scaled_result[n + face] = action / data_->state_scales[n + face];
+    }
+}
+
+void IsothermalPipeModel::CachedStateDerivatives::jacobian_transpose_action(
+    std::span<const double> scaled_cotangent,
+    std::span<double> scaled_result) const
+{
+    if (!data_) throw std::logic_error("cached pipe derivatives are empty");
+    const std::size_t n = data_->cells;
+    const std::size_t dimension = 2 * n;
+    if (scaled_cotangent.size() != dimension || scaled_result.size() != dimension)
+        throw std::invalid_argument("cached pipe transposed Jacobian dimensions differ");
+    std::fill(scaled_result.begin(), scaled_result.end(), 0.0);
+
+    for (std::size_t node = 1; node < n; ++node) {
+        const double cotangent = scaled_cotangent[node - 1] /
+            data_->state_scales[node - 1];
+        scaled_result[n + node - 1] += cotangent *
+            data_->state_scales[n + node - 1];
+        scaled_result[n + node] -= cotangent * data_->state_scales[n + node];
+    }
+    const double final_cotangent = scaled_cotangent[n - 1] /
+        data_->state_scales[n - 1];
+    scaled_result[2 * n - 1] += final_cotangent * data_->state_scales[2 * n - 1];
+
+    for (std::size_t face = 0; face < n; ++face) {
+        const auto& grad = data_->face_gradients[face];
+        const double cotangent = scaled_cotangent[n + face] /
+            data_->state_scales[n + face];
+        if (face > 0)
+            scaled_result[face - 1] += cotangent * grad.left_mass *
+                data_->state_scales[face - 1];
+        scaled_result[face] += cotangent * grad.right_mass *
+            data_->state_scales[face];
+        scaled_result[n + face] += cotangent * grad.flow *
+            data_->state_scales[n + face];
+    }
+}
+
+void IsothermalPipeModel::CachedStateDerivatives::jacobian_directional_action(
+    std::span<const double> scaled_direction,
+    std::span<const double> scaled_vector,
+    std::span<double> scaled_result) const
+{
+    if (!data_) throw std::logic_error("cached pipe derivatives are empty");
+    const std::size_t n = data_->cells;
+    const std::size_t dimension = 2 * n;
+    if (scaled_direction.size() != dimension || scaled_vector.size() != dimension ||
+        scaled_result.size() != dimension)
+        throw std::invalid_argument("cached pipe Hessian action dimensions differ");
+
+    std::vector<double> direction(dimension), vector(dimension), image(dimension, 0.0);
+    for (std::size_t i = 0; i < dimension; ++i) {
+        direction[i] = scaled_direction[i] * data_->state_scales[i];
+        vector[i] = scaled_vector[i] * data_->state_scales[i];
+    }
+    for (std::size_t face = 0; face < n; ++face) {
+        const auto& h = data_->face_hessians[face];
+        const std::array<double, 3> v{
+            face == 0 ? 0.0 : vector[face - 1], vector[face], vector[n + face]};
+        const std::array<double, 3> d{
+            face == 0 ? 0.0 : direction[face - 1], direction[face], direction[n + face]};
+        double action = 0.0;
+        for (std::size_t i = 0; i < 3; ++i)
+            for (std::size_t j = 0; j < 3; ++j)
+                action += h[i][j] * d[j] * v[i];
+        image[n + face] = action;
+    }
+    for (std::size_t i = 0; i < dimension; ++i)
+        scaled_result[i] = image[i] / data_->state_scales[i];
+}
+
+std::vector<double>
+IsothermalPipeModel::CachedStateDerivatives::hessian_bilinear_pullback(
+    std::span<const double> scaled_left,
+    std::span<const double> scaled_right) const
+{
+    if (!data_) throw std::logic_error("cached pipe derivatives are empty");
+    const std::size_t n = data_->cells;
+    const std::size_t dimension = 2 * n;
+    if (scaled_left.size() != dimension || scaled_right.size() != dimension)
+        throw std::invalid_argument("cached pipe Hessian pullback dimensions differ");
+
+    std::vector<double> result(dimension, 0.0);
+    for (std::size_t face = 0; face < n; ++face) {
+        const auto& h = data_->face_hessians[face];
+        const double left = scaled_left[n + face] / data_->state_scales[n + face];
+        const std::array<double, 3> right{
+            face == 0 ? 0.0 : scaled_right[face - 1] * data_->state_scales[face - 1],
+            scaled_right[face] * data_->state_scales[face],
+            scaled_right[n + face] * data_->state_scales[n + face]};
+        const std::array<std::size_t, 3> index{
+            face == 0 ? 0 : face - 1, face, n + face};
+        for (std::size_t i = face == 0 ? 1 : 0; i < 3; ++i) {
+            double value = 0.0;
+            for (std::size_t j = 0; j < 3; ++j)
+                value += h[i][j] * right[j];
+            result[index[i]] += left * value * data_->state_scales[index[i]];
+        }
+    }
+    return result;
 }
 
 void IsothermalPipeModel::scaled_jacobian_directional_action(

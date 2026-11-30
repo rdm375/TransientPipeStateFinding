@@ -5,7 +5,9 @@
 #include "thermomodel/model.hpp"
 
 #include <cstddef>
+#include <memory>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace pipe_state {
@@ -40,6 +42,30 @@ struct PressureFlowState {
 
 class IsothermalPipeModel {
 public:
+    class CachedStateDerivatives {
+    public:
+        void jacobian_action(
+            std::span<const double> scaled_direction,
+            std::span<double> scaled_result) const;
+        void jacobian_transpose_action(
+            std::span<const double> scaled_cotangent,
+            std::span<double> scaled_result) const;
+        void jacobian_directional_action(
+            std::span<const double> scaled_direction,
+            std::span<const double> scaled_vector,
+            std::span<double> scaled_result) const;
+        [[nodiscard]] std::vector<double> hessian_bilinear_pullback(
+            std::span<const double> scaled_left,
+            std::span<const double> scaled_right) const;
+
+    private:
+        friend class IsothermalPipeModel;
+        struct Data;
+        explicit CachedStateDerivatives(std::shared_ptr<const Data> data)
+            : data_(std::move(data)) {}
+        std::shared_ptr<const Data> data_;
+    };
+
     IsothermalPipeModel(Configuration configuration,
                         const thermomodel::Model& eos);
 
@@ -101,6 +127,12 @@ public:
         std::span<const double> scaled_state,
         std::span<const double> scaled_left,
         std::span<const double> scaled_right,
+        double outlet_mass_flow) const;
+
+    // Prepare state-dependent EOS/friction derivative data once, then reuse
+    // it across all tangent and adjoint directions at this frozen state.
+    [[nodiscard]] CachedStateDerivatives cache_state_derivatives(
+        std::span<const double> scaled_state,
         double outlet_mass_flow) const;
 
     // Derivative of the corrected steady profile with respect to its prescribed
