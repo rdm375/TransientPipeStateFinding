@@ -1,0 +1,134 @@
+generating deterministic truth prehistory at 102 kg/s for 300 s
+prehistory accepted_steps=365 rejected_steps=1
+generating transient truth on 100 cells with 3 s observation spacing
+truth accepted_steps=1144 rejected_steps=7
+starting transient state optimization from the Newton state
+building whitened observation Jacobian (1202 x 200) with TLM basis directions
+  SVD Jacobian columns 25/200
+  SVD Jacobian columns 50/200
+  SVD Jacobian columns 75/200
+  SVD Jacobian columns 100/200
+  SVD Jacobian columns 125/200
+  SVD Jacobian columns 150/200
+  SVD Jacobian columns 175/200
+  SVD Jacobian columns 200/200
+prior-scaled weak-mode Tikhonov strength=1000 weak modes=170/200 posterior-std cutoff=0.5
+full-horizon optimizer_iteration=1 objective=5833.27 gradient_norm=2.69376e+06
+full-horizon optimizer_iteration=2 objective=218.466 gradient_norm=196985
+full-horizon optimizer_iteration=3 objective=161.993 gradient_norm=168429
+full-horizon optimizer_iteration=4 objective=3.87606 gradient_norm=14509.1
+full-horizon optimizer_iteration=5 objective=2.0806 gradient_norm=8626.1
+full-horizon optimizer_iteration=6 objective=0.889234 gradient_norm=2207.99
+full-horizon optimizer_iteration=7 objective=0.783998 gradient_norm=1384.94
+full-horizon optimizer_iteration=8 objective=0.719186 gradient_norm=847.007
+full-horizon optimizer_iteration=9 objective=0.690632 gradient_norm=925.274
+full-horizon optimizer_iteration=10 objective=0.686967 gradient_norm=1762.73
+full-horizon optimizer_iteration=11 objective=0.674425 gradient_norm=902.986
+full-horizon optimizer_iteration=12 objective=0.666494 gradient_norm=721.095
+full-horizon optimizer_iteration=13 objective=0.645896 gradient_norm=653.37
+full-horizon optimizer_iteration=14 objective=0.632505 gradient_norm=681.88
+full-horizon optimizer_iteration=15 objective=0.627484 gradient_norm=605.637
+full-horizon optimizer_iteration=16 objective=0.62318 gradient_norm=375.517
+full-horizon optimizer_iteration=17 objective=0.618562 gradient_norm=964.885
+full-horizon optimizer_iteration=18 objective=0.616756 gradient_norm=1218.41
+full-horizon optimizer_iteration=19 objective=0.61295 gradient_norm=441.089
+full-horizon optimizer_iteration=20 objective=0.611315 gradient_norm=561.326
+full-horizon optimizer_iteration=21 objective=0.609211 gradient_norm=465.198
+full-horizon optimizer_iteration=22 objective=0.604278 gradient_norm=398.891
+full-horizon optimizer_iteration=23 objective=0.595901 gradient_norm=520.315
+full-horizon optimizer_iteration=24 objective=0.593861 gradient_norm=2024.51
+full-horizon optimizer_iteration=25 objective=0.587962 gradient_norm=341.492
+full-horizon optimizer_iteration=26 objective=0.586513 gradient_norm=300.712
+full-horizon optimizer_iteration=27 objective=0.585385 gradient_norm=372.161
+full-horizon optimizer_iteration=28 objective=0.584938 gradient_norm=499.998
+full-horizon optimizer_iteration=29 objective=0.583997 gradient_norm=321.458
+full-horizon optimizer_iteration=30 objective=0.582755 gradient_norm=247.135
+full-horizon optimizer_iteration=31 objective=0.580252 gradient_norm=420.238
+full-horizon optimizer_iteration=32 objective=0.57894 gradient_norm=419.227
+full-horizon optimizer_iteration=33 objective=0.577985 gradient_norm=489.352
+full-horizon optimizer_iteration=34 objective=0.577468 gradient_norm=234.702
+full-horizon optimizer_iteration=35 objective=0.576876 gradient_norm=314.556
+full-horizon optimizer_iteration=36 objective=0.576183 gradient_norm=456.468
+full-horizon optimizer_iteration=37 objective=0.574763 gradient_norm=508.353
+full-horizon optimizer_iteration=38 objective=0.573056 gradient_norm=703.517
+full-horizon optimizer_iteration=39 objective=0.572477 gradient_norm=244.121
+full-horizon optimizer_iteration=40 objective=0.571473 gradient_norm=257.065
+full-horizon optimizer_iteration=41 objective=0.569951 gradient_norm=662.515
+full-horizon optimizer_iteration=42 objective=0.568519 gradient_norm=241.472
+full-horizon optimizer_iteration=43 objective=0.567623 gradient_norm=235.881
+full-horizon optimizer_iteration=44 objective=0.565222 gradient_norm=217.604
+full-horizon optimizer_iteration=45 objective=0.564206 gradient_norm=347.075
+full-horizon optimizer_iteration=46 objective=0.563762 gradient_norm=484.141
+full-horizon optimizer_iteration=47 objective=0.56324 gradient_norm=233.11
+full-horizon optimizer_iteration=48 objective=0.562818 gradient_norm=176.262
+full-horizon optimizer_iteration=49 objective=0.562399 gradient_norm=198.735
+full-horizon optimizer_iteration=50 objective=0.561796 gradient_norm=647.976
+full-horizon optimizer_iteration=51 objective=0.56064 gradient_norm=349.667
+full-horizon optimizer_iteration=52 objective=0.56012 gradient_norm=144.272
+full-horizon optimizer_iteration=53 objective=0.559824 gradient_norm=149.792
+full-horizon optimizer_iteration=54 objective=0.559653 gradient_norm=137.455
+full-horizon optimizer_iteration=55 objective=0.55941 gradient_norm=554.54
+full-horizon optimizer_iteration=56 objective=0.558747 gradient_norm=176.785
+full-horizon optimizer_iteration=57 objective=0.558317 gradient_norm=188.243
+full-horizon optimizer_iteration=58 objective=0.557991 gradient_norm=184.331
+full-horizon optimizer_iteration=59 objective=0.557264 gradient_norm=414.43
+full-horizon optimizer_iteration=60 objective=0.556822 gradient_norm=330.041
+full-horizon optimizer_iteration=61 objective=0.55624 gradient_norm=173.504
+full-horizon optimizer_iteration=62 objective=0.556018 gradient_norm=143.143
+full-horizon optimizer_iteration=63 objective=0.555476 gradient_norm=424.718
+full-horizon optimizer_iteration=64 objective=0.555025 gradient_norm=236.208
+full-horizon optimizer_iteration=65 objective=0.554771 gradient_norm=184.935
+full-horizon optimizer_iteration=66 objective=0.554328 gradient_norm=101.875
+full-horizon optimizer_iteration=67 objective=0.554117 gradient_norm=110.218
+full-horizon optimizer_iteration=68 objective=0.553832 gradient_norm=113.627
+full-horizon optimizer_iteration=69 objective=0.553379 gradient_norm=221.088
+full-horizon optimizer_iteration=70 objective=0.552916 gradient_norm=220.507
+full-horizon optimizer_iteration=71 objective=0.552783 gradient_norm=411.624
+full-horizon optimizer_iteration=72 objective=0.552528 gradient_norm=165.393
+full-horizon optimizer_iteration=73 objective=0.552351 gradient_norm=152.622
+full-horizon optimizer_iteration=74 objective=0.552184 gradient_norm=207.215
+full-horizon optimizer_iteration=75 objective=0.55185 gradient_norm=225.021
+full-horizon optimizer_iteration=76 objective=0.551465 gradient_norm=214.715
+full-horizon optimizer_iteration=77 objective=0.551339 gradient_norm=287.783
+full-horizon optimizer_iteration=78 objective=0.551189 gradient_norm=309.888
+full-horizon optimizer_iteration=79 objective=0.551102 gradient_norm=149.972
+full-horizon optimizer_iteration=80 objective=0.551033 gradient_norm=94.5344
+full-horizon optimizer_iteration=81 objective=0.550913 gradient_norm=95.7167
+full-horizon optimizer_iteration=82 objective=0.550785 gradient_norm=113.122
+full-horizon optimizer_iteration=83 objective=0.550543 gradient_norm=100.553
+full-horizon optimizer_iteration=84 objective=0.550501 gradient_norm=199.043
+full-horizon optimizer_iteration=85 objective=0.550379 gradient_norm=339.413
+full-horizon optimizer_iteration=86 objective=0.550184 gradient_norm=70.1877
+full-horizon optimizer_iteration=87 objective=0.550145 gradient_norm=57.2395
+full-horizon optimizer_iteration=88 objective=0.550063 gradient_norm=65.9291
+full-horizon optimizer_iteration=89 objective=0.549932 gradient_norm=90.8559
+full-horizon optimizer_iteration=90 objective=0.549847 gradient_norm=138.056
+full-horizon optimizer_iteration=91 objective=0.549758 gradient_norm=65.6903
+full-horizon optimizer_iteration=92 objective=0.54968 gradient_norm=96.8989
+full-horizon optimizer_iteration=93 objective=0.549624 gradient_norm=74.3659
+full-horizon optimizer_iteration=94 objective=0.549584 gradient_norm=328.553
+full-horizon optimizer_iteration=95 objective=0.549465 gradient_norm=126.109
+full-horizon optimizer_iteration=96 objective=0.54937 gradient_norm=82.992
+full-horizon optimizer_iteration=97 objective=0.549329 gradient_norm=106.353
+full-horizon optimizer_iteration=98 objective=0.549255 gradient_norm=76.4291
+full-horizon optimizer_iteration=99 objective=0.549211 gradient_norm=55.475
+full-horizon optimizer_iteration=100 objective=0.549164 gradient_norm=94.7642
+full-horizon optimizer_iteration=101 objective=0.549138 gradient_norm=84.0085
+full-horizon optimizer_iteration=102 objective=0.549048 gradient_norm=119.434
+full-horizon optimizer_iteration=103 objective=0.549027 gradient_norm=123.54
+full-horizon optimizer_iteration=104 objective=0.549 gradient_norm=72.3531
+full-horizon optimizer_iteration=105 objective=0.548966 gradient_norm=51.2986
+full-horizon optimizer_iteration=106 objective=0.548874 gradient_norm=38.2745
+building whitened observation Jacobian (1202 x 200) with TLM basis directions
+  SVD Jacobian columns 25/200
+  SVD Jacobian columns 50/200
+  SVD Jacobian columns 75/200
+  SVD Jacobian columns 100/200
+  SVD Jacobian columns 125/200
+  SVD Jacobian columns 150/200
+  SVD Jacobian columns 175/200
+  SVD Jacobian columns 200/200
+direct one-sided Jacobi SVD converged=yes sweeps=36 max column correlation=4.99489e-14 numerical rank=157/200 unresolved dimension=43 relative cutoff=2.66898e-13
+prior-scaled window adequacy target was not met by 1800 s
+full singular spectrum written to results/weak-mode-tikhonov-1000-300-spectrum.csv
+window adequacy profile written to results/weak-mode-tikhonov-1000-300-window.csv

@@ -51,11 +51,13 @@ transient observations as data.
 600-second window. The truth initial state comes from a 300-second, 102 kg/s
 prehistory; the optimizer begins from the 100 kg/s Newton profile. The
 100-cell analysis trajectory uses a fixed 100 kg/s outlet-flow boundary and
-synthetic outlet-pressure/inlet-flow observations every three seconds. A
-single adjoint-gradient update is attempted. The result reports observation
-objective reduction, gradient checks, and initial/interior state errors.
-This short experiment evaluates the first update; it does not claim unique or
-complete recovery of the 200-coordinate initial state.
+synthetic outlet-pressure/inlet-flow observations every three seconds. The
+adjoint-gradient optimizer permits up to 100 updates by default, stopping
+early when its relative gradient criterion is met or the line search fails.
+Use `--max-iterations N` to change that ceiling. The result reports observation
+objective reduction, gradient checks, and initial/interior state errors. It
+does not claim unique or complete recovery of the 200-coordinate
+initial state.
 
 ## Direct SVD, numerical rank, and unresolved-error dynamics
 
@@ -133,6 +135,131 @@ are needed to determine whether a larger nullspace does.
 That run also reported `max_iterations` after one accepted update, so it does
 not characterize a converged least-squares solution. The singular analysis is
 local to the final trajectory of that one-update fit.
+
+## Choosing an observation-window length
+
+The short-transient example now reports a window-adequacy profile. It asks
+whether the pressure and flow records at the pipe ends, collected from t=0
+through each candidate horizon, would reduce uncertainty in the internal
+cell-mass and flow coordinates under a stated linear-Gaussian prior and
+measurement model.
+
+Let J_T be the weighted, noise-whitened sensitivity of all observations up
+to time T with respect to the initial state. Let D be a diagonal matrix of
+prior standard deviations for the initial state. The calculation forms
+
+    C_T = (I + D^T J_T^T J_T D)^-1.
+
+C_T is the posterior covariance in prior-standard-deviation coordinates for
+the locally linear model. The CSV reports the RMS posterior standard
+deviation divided by the prior standard deviation for all coordinates, for
+cell-mass coordinates, and for flow coordinates. It also reports the fraction
+of coordinates in each group whose posterior standard deviation falls below a
+chosen fraction of its prior value.
+
+The defaults are a 1% relative prior standard deviation around the Newton
+initial state, a target posterior standard deviation of 50% of prior, and a
+90% coordinate-coverage target in both groups. The first sampled horizon where
+both the mass and flow coverage targets are met is reported as the minimum
+adequate window under those assumptions. Checkpoints default to 60 seconds;
+the final horizon is always included. These are explicit starting criteria,
+not universal definitions of observability. Set them from expected
+initial-state uncertainty, sensor uncertainty, and the state accuracy needed
+for the application.
+
+The noise scales currently used to whiten the observations are 1000 Pa and
+1 kg/s; they remain assumptions until verified against instrumentation. The
+prior is expressed relative to the Newton state in the model's scaled
+conserved coordinates. Therefore the adequacy horizon is conditional on both
+the measurement and prior scales. The machine-precision rank from the direct
+SVD answers a different question: whether a direction is numerically
+distinguishable at all. The posterior metric asks whether the available data
+reduce uncertainty enough for a selected estimation target.
+
+Candidate windows are nested prefixes of one forward trajectory. In a fixed
+linearization, adding observations adds positive-semidefinite information, so
+the posterior covariance cannot increase. The configured boundary-flow pulse
+at 601–1201 seconds also changes the trajectory dynamics; when running beyond
+600 seconds, improvements after that time reflect both a longer window and
+the additional known transient excitation. The run can be extended with
+--horizon-s, and the profile checkpoint interval and adequacy assumptions
+can be changed on the command line:
+
+    ./build/pipe_short_transient_state_recovery \
+      --horizon-s 1800 \
+      --window-step-s 60 \
+      --prior-relative-sigma 0.01 \
+      --target-relative-std 0.5 \
+      --target-state-coverage 0.9 \
+      --window-adequacy-csv results/window-adequacy-1800s.csv
+
+The resulting window profile is local to the fitted trajectory and uses the
+current observation sensitivity. The optimizer permits up to 100 updates by
+default; a `max_iterations` status means the configured limit was reached and is not a
+final-converged-estimator guarantee. The first reported adequate window is
+the earliest tested checkpoint, not a continuous-time optimum. Inspect the
+full profile before choosing a production data window.
+
+## Sensitivity-informed generalized Tikhonov experiment
+
+The optimizer now supports a background penalty targeted at weakly observed
+initial-state combinations. Let `x_b` be the Newton steady-state profile and
+let `D` contain the configured prior standard deviations. At the Newton
+trajectory, the example forms the noise-whitened observation Jacobian in
+prior-scaled coordinates, `A_D = W^(1/2) J D`, and computes its direct
+one-sided Jacobi SVD. The right singular vectors with posterior standard
+deviation ratio above the configured target are classified as weak. With the
+default target ratio 0.5, this means `sigma <= sqrt(3)` because the linear
+posterior ratio is `1 / sqrt(1 + sigma^2)`.
+
+The added term is
+
+    J_reg(x) = (lambda / 2) ||V_w^T D^-1 (x - x_b)||^2,
+
+where `V_w` contains those weak right singular vectors. It is a generalized
+Tikhonov penalty: it holds poorly observed combinations near the Newton
+background while allowing the observations to move well-observed directions.
+The penalty basis is computed once at the Newton trajectory and held fixed
+throughout optimization. Its adjoint contribution is added to the data
+gradient, the line-search objective, and the finite-difference gradient
+check. The CSV reports regularization objective components and the number of
+penalized modes. The default strength is `lambda=1`; set it to zero to recover
+the unregularized fit.
+
+Compare matched runs using the same horizon and data:
+
+    ./build/pipe_short_transient_state_recovery \
+      --weak-mode-regularization 0 \
+      --spectrum-csv results/unregularized-spectrum.csv
+
+    ./build/pipe_short_transient_state_recovery \
+      --weak-mode-regularization 1 \
+      --spectrum-csv results/weak-mode-tikhonov-spectrum.csv
+
+The output reports state error and TLM gain at 150, 300, 450, 600, 900, 1200,
+1500, and 1800 seconds. Anchors beyond a shorter requested horizon are
+written as `nan`. The optimizer limit can be set with `--max-iterations N`;
+the default is 100, extending the previous 16-update ceiling.
+
+Compare `initial_data_objective`/`final_data_objective`, the regularization
+objective, recovered initial-state error, and anchor-time state errors. The
+total objective includes data plus regularization. A lower total objective
+does not by itself mean lower error to truth: this synthetic experiment knows
+the truth only for evaluation, while a real estimator does not. The penalty
+expresses confidence in the Newton background; it cannot manufacture
+information in an unobservable direction, and a biased background can make
+the recovered truth worse. The one-sided SVD and optimization are costly on
+the full mesh, but are retained here as a transparent reference experiment.
+
+The prior-scaled covariance uses a positive-definite identity-plus-information
+factorization, so unresolved observation directions remain represented as
+prior uncertainty rather than being assigned zero uncertainty or inverted
+through tiny singular values. This makes the window metric stable in the
+presence of the numerical nullspace seen in the full-spectrum report.
+Coordinate coverage is based on marginal cell-mass and flow variances; it can
+hide a poorly determined correlated combination. Read it with the full
+singular spectrum and unresolved-subspace diagnostics, which expose such
+combinations.
 
 ## Further analysis to add
 

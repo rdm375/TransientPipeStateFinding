@@ -36,15 +36,34 @@ constexpr double pressure_sigma_pa = 1000.0;
 constexpr double inlet_flow_sigma_kg_s = 1.0;
 constexpr double theta = 0.65;
 constexpr double observation_interval = 3.0;
-constexpr int maximum_optimizer_iterations = 1;
+constexpr int default_maximum_optimizer_iterations = 100;
 constexpr std::size_t lbfgs_history = 6;
 
-constexpr std::array<double, 4> anchor_times{
-    150.0, 300.0, 450.0, 600.0};
-std::vector<double> integration_targets()
+struct WindowAdequacyOptions {
+    double checkpoint_interval_s{60.0};
+    double prior_relative_sigma{0.01};
+    double target_posterior_std_ratio{0.5};
+    double target_coordinate_coverage{0.9};
+};
+
+struct WindowAdequacyPoint {
+    double horizon_s{};
+    std::size_t observation_count{};
+    double overall_rms_posterior_std_ratio{};
+    double mass_rms_posterior_std_ratio{};
+    double flow_rms_posterior_std_ratio{};
+    double mass_coordinate_coverage{};
+    double flow_coordinate_coverage{};
+    bool adequate{};
+};
+
+constexpr std::array<double, 8> anchor_times{
+    150.0, 300.0, 450.0, 600.0, 900.0, 1'200.0, 1'500.0, 1'800.0};
+std::vector<double> integration_targets(double horizon)
 {
-    std::vector<double> result{pulse_start, pulse_end, final_time,
-        anchor_times[0], anchor_times[1], anchor_times[2], anchor_times[3]};
+    std::vector<double> result{horizon, pulse_start, pulse_end};
+    for (const double anchor : anchor_times)
+        if (anchor <= horizon) result.push_back(anchor);
     std::sort(result.begin(), result.end());
     result.erase(std::unique(result.begin(), result.end()), result.end());
     return result;
@@ -162,7 +181,8 @@ asdole::MatrixFreeDerivativeActions make_derivatives(
 ForwardRun generate_truth(
     const pipe_state::IsothermalPipeModel& model,
     std::span<const double> initial_state,
-    bool prehistory = false)
+    bool prehistory = false,
+    double analysis_horizon = final_time)
 {
     asdole::AdaptiveOptions adaptive;
     adaptive.absolute_tolerance = 1.0e-8;
@@ -178,9 +198,9 @@ ForwardRun generate_truth(
     double h = 0.1;
     std::size_t target_index = 0;
     std::size_t attempts = 0;
-    const double horizon = prehistory ? prehistory_duration : final_time;
+    const double horizon = prehistory ? prehistory_duration : analysis_horizon;
     const std::vector<double> targets = prehistory
-        ? std::vector<double>{prehistory_duration} : integration_targets();
+        ? std::vector<double>{prehistory_duration} : integration_targets(analysis_horizon);
     const auto flow_schedule = [prehistory](double t) {
         return prehistory ? pulse_flow : flow_at(t);
     };
@@ -280,10 +300,19 @@ std::vector<Observation> observe(
     return result;
 }
 
-std::vector<ObservationSample> observation_samples(const ForwardRun& run)
+std::vector<ObservationSample> observation_samples(
+    const ForwardRun& run, double horizon)
 {
+    std::vector<double> sample_times;
+    for (double time = 0.0; time <= horizon + 1.0e-9;
+         time += observation_interval)
+        sample_times.push_back(std::min(time, horizon));
+    if (sample_times.empty() || std::abs(sample_times.back() - horizon) > 1.0e-9)
+        sample_times.push_back(horizon);
+
     std::vector<ObservationSample> result;
-    for (double time = 0.0; time <= final_time; time += observation_interval) {
+    result.reserve(sample_times.size());
+    for (const double time : sample_times) {
         const auto right = std::lower_bound(run.times.begin(), run.times.end(), time);
         if (right == run.times.end())
             throw std::runtime_error("fixed observation time exceeds the trajectory");
@@ -531,9 +560,12 @@ struct WeakSvdAnalysis {
     double rank_relative_cutoff{};
     double unresolved_error_projection{};
     double projection_onto_three_weak_modes{};
+    std::vector<asdole::Vector> right_modes; // weakest to strongest
     asdole::Vector unresolved_error_component;
     std::array<double, anchor_times.size()> unresolved_state_gain{};
     std::vector<WeakSingularMode> spectrum; // ordered weakest to strongest
+    std::vector<WindowAdequacyPoint> window_adequacy;
+    double earliest_adequate_horizon_s{std::numeric_limits<double>::quiet_NaN()};
 };
 
 long double column_dot(std::span<const double> matrix,
@@ -549,6 +581,151 @@ long double column_dot(std::span<const double> matrix,
     return sum;
 }
 
+
+// Add observation information in chronological prefixes, then compute the
+// diagonal of the prior-scaled linear-Gaussian posterior covariance. The
+// identity prior makes this factorization positive definite even when the
+// observations leave exact null directions.
+void compute_window_adequacy(
+    WeakSvdAnalysis& result,
+    std::span<const double> whitened_jacobian,
+    std::size_t observation_rows,
+    std::size_t state_dimension,
+    std::span<const ObservationSample> samples,
+    std::span<const double> prior_standard_deviations,
+    const WindowAdequacyOptions& options)
+{
+    if (observation_rows != 2 * samples.size() ||
+        prior_standard_deviations.size() != state_dimension ||
+        state_dimension == 0 || state_dimension % 2 != 0)
+        throw std::invalid_argument("window-adequacy dimensions differ");
+    if (!(options.checkpoint_interval_s > 0.0) ||
+        !(options.prior_relative_sigma > 0.0) ||
+        !(options.target_posterior_std_ratio > 0.0) ||
+        !(options.target_coordinate_coverage > 0.0 &&
+          options.target_coordinate_coverage <= 1.0))
+        throw std::invalid_argument("invalid window-adequacy options");
+
+    const std::size_t mass_dimension = state_dimension / 2;
+    std::vector<double> information(state_dimension * state_dimension, 0.0);
+    for (std::size_t i = 0; i < state_dimension; ++i)
+        information[i * state_dimension + i] = 1.0;
+
+    const double final_window = samples.empty() ? 0.0 : samples.back().time;
+    std::vector<double> checkpoints{0.0};
+    for (double t = options.checkpoint_interval_s;
+         t < final_window - 1.0e-9; t += options.checkpoint_interval_s)
+        checkpoints.push_back(t);
+    if (checkpoints.empty() || std::abs(checkpoints.back() - final_window) > 1.0e-9)
+        checkpoints.push_back(final_window);
+
+    std::size_t included_samples = 0;
+    for (const double horizon : checkpoints) {
+        std::size_t new_count = included_samples;
+        while (new_count < samples.size() &&
+               samples[new_count].time <= horizon + 1.0e-9)
+            ++new_count;
+
+        for (std::size_t sample = included_samples; sample < new_count; ++sample) {
+            for (std::size_t channel = 0; channel < 2; ++channel) {
+                const std::size_t row = 2 * sample + channel;
+                for (std::size_t i = 0; i < state_dimension; ++i) {
+                    const double zi = whitened_jacobian[row * state_dimension + i] *
+                        prior_standard_deviations[i];
+                    for (std::size_t j = 0; j <= i; ++j) {
+                        const double zj = whitened_jacobian[row * state_dimension + j] *
+                            prior_standard_deviations[j];
+                        information[i * state_dimension + j] += zi * zj;
+                    }
+                }
+            }
+        }
+        included_samples = new_count;
+
+        // Cholesky factorize the symmetric prior-plus-data information matrix.
+        std::vector<double> lower(state_dimension * state_dimension, 0.0);
+        for (std::size_t i = 0; i < state_dimension; ++i) {
+            for (std::size_t j = 0; j <= i; ++j) {
+                long double value = information[i * state_dimension + j];
+                for (std::size_t k = 0; k < j; ++k)
+                    value -= static_cast<long double>(
+                        lower[i * state_dimension + k]) *
+                        lower[j * state_dimension + k];
+                if (i == j) {
+                    if (!(value > 0.0L))
+                        throw std::runtime_error(
+                            "window-adequacy information matrix is not positive definite");
+                    lower[i * state_dimension + j] =
+                        std::sqrt(static_cast<double>(value));
+                } else {
+                    lower[i * state_dimension + j] =
+                        static_cast<double>(value) /
+                        lower[j * state_dimension + j];
+                }
+            }
+        }
+
+        // For F = L L^T, diag(F^-1)_j = ||L^-1 e_j||^2.
+        std::vector<double> posterior_variance(state_dimension, 0.0);
+        std::vector<double> solve(state_dimension, 0.0);
+        for (std::size_t column = 0; column < state_dimension; ++column) {
+            std::fill(solve.begin(), solve.end(), 0.0);
+            for (std::size_t i = 0; i < state_dimension; ++i) {
+                long double value = i == column ? 1.0L : 0.0L;
+                for (std::size_t k = 0; k < i; ++k)
+                    value -= static_cast<long double>(
+                        lower[i * state_dimension + k]) * solve[k];
+                solve[i] = static_cast<double>(value) /
+                    lower[i * state_dimension + i];
+            }
+            long double variance = 0.0L;
+            for (const double value : solve)
+                variance += static_cast<long double>(value) * value;
+            posterior_variance[column] =
+                std::clamp(static_cast<double>(variance), 0.0, 1.0);
+        }
+
+        long double total_variance = 0.0L;
+        long double mass_variance = 0.0L;
+        long double flow_variance = 0.0L;
+        std::size_t mass_covered = 0;
+        std::size_t flow_covered = 0;
+        for (std::size_t i = 0; i < state_dimension; ++i) {
+            const double standard_deviation = std::sqrt(posterior_variance[i]);
+            total_variance += posterior_variance[i];
+            if (i < mass_dimension) {
+                mass_variance += posterior_variance[i];
+                mass_covered += standard_deviation <=
+                    options.target_posterior_std_ratio;
+            } else {
+                flow_variance += posterior_variance[i];
+                flow_covered += standard_deviation <=
+                    options.target_posterior_std_ratio;
+            }
+        }
+
+        WindowAdequacyPoint point;
+        point.horizon_s = horizon;
+        point.observation_count = included_samples;
+        point.overall_rms_posterior_std_ratio = std::sqrt(
+            static_cast<double>(total_variance / state_dimension));
+        point.mass_rms_posterior_std_ratio = std::sqrt(
+            static_cast<double>(mass_variance / mass_dimension));
+        point.flow_rms_posterior_std_ratio = std::sqrt(
+            static_cast<double>(flow_variance / mass_dimension));
+        point.mass_coordinate_coverage =
+            static_cast<double>(mass_covered) / mass_dimension;
+        point.flow_coordinate_coverage =
+            static_cast<double>(flow_covered) / mass_dimension;
+        point.adequate =
+            point.mass_coordinate_coverage >= options.target_coordinate_coverage &&
+            point.flow_coordinate_coverage >= options.target_coordinate_coverage;
+        if (point.adequate && !std::isfinite(result.earliest_adequate_horizon_s))
+            result.earliest_adequate_horizon_s = horizon;
+        result.window_adequacy.push_back(point);
+    }
+}
+
 // Direct one-sided Jacobi SVD of the whitened observation Jacobian A = W^(1/2)J.
 // This avoids squaring the condition number by forming J^T W J. Columns of A
 // are obtained from the cached-trajectory TLM; right vectors are accumulated
@@ -557,11 +734,16 @@ long double column_dot(std::span<const double> matrix,
 WeakSvdAnalysis analyze_remaining_error_weak_modes(
     const CompositeSensitivity& sensitivity,
     std::span<const double> weights,
-    std::span<const double> remaining_error)
+    std::span<const double> remaining_error,
+    std::span<const ObservationSample> samples,
+    std::span<const double> prior_standard_deviations,
+    const WindowAdequacyOptions& adequacy_options,
+    std::span<const double> column_scales = {})
 {
     const std::size_t n = sensitivity.input_dimension();
     const std::size_t m = sensitivity.output_dimension();
-    if (remaining_error.size() != n || weights.size() * 2 != m)
+    if (remaining_error.size() != n || weights.size() * 2 != m ||
+        (!column_scales.empty() && column_scales.size() != n))
         throw std::invalid_argument("SVD analysis dimensions differ");
 
     // Row-major dense whitened Jacobian. With this example's 402 by 200
@@ -572,7 +754,7 @@ WeakSvdAnalysis analyze_remaining_error_weak_modes(
     std::cerr << "building whitened observation Jacobian (" << m << " x " << n
               << ") with TLM basis directions\n";
     for (std::size_t column = 0; column < n; ++column) {
-        direction[column] = 1.0;
+        direction[column] = column_scales.empty() ? 1.0 : column_scales[column];
         const auto image = sensitivity.apply(direction);
         direction[column] = 0.0;
         if ((column + 1) % 25 == 0 || column + 1 == n)
@@ -769,6 +951,10 @@ WeakSvdAnalysis analyze_remaining_error_weak_modes(
     result.projection_onto_three_weak_modes = error_norm > 0.0
         ? std::sqrt(three_weak_projection_square) / error_norm
         : 0.0;
+    result.right_modes = right_modes;
+    if (column_scales.empty())
+        compute_window_adequacy(result, original_a, m, n, samples,
+                                prior_standard_deviations, adequacy_options);
 
     double orthogonality_defect = 0.0;
     const std::size_t reported = std::min<std::size_t>(3, n);
@@ -786,13 +972,47 @@ WeakSvdAnalysis analyze_remaining_error_weak_modes(
 
 struct LocalSolve {
     double objective{};
+    double data_objective{};
+    double regularization_objective{};
     double pressure_objective{};
     double flow_objective{};
     asdole::Vector gradient;
     double adjoint_defect{};
     double directional_pressure_response{};
     double directional_flow_response{};
-    std::array<double, anchor_times.size()> directional_state_gain{};
+    std::array<double, anchor_times.size()> directional_state_gain;
+};
+
+// Generalized Tikhonov penalty in prior-scaled coordinates, restricted to
+// weak right-singular directions of the whitened observation Jacobian.
+// q = D^{-1}(x - x_background), and J_reg = lambda/2 ||V_w^T q||^2.
+struct WeakModeRegularizer {
+    asdole::Vector background;
+    asdole::Vector prior_scales;
+    std::vector<asdole::Vector> weak_modes;
+    double strength{};
+
+    double value_and_add_gradient(std::span<const double> state,
+                                  asdole::Vector* gradient) const
+    {
+        if (strength == 0.0 || weak_modes.empty()) return 0.0;
+        if (state.size() != background.size() || prior_scales.size() != state.size())
+            throw std::invalid_argument("weak-mode regularizer dimensions differ");
+        asdole::Vector q(state.size());
+        for (std::size_t i = 0; i < state.size(); ++i)
+            q[i] = (state[i] - background[i]) / prior_scales[i];
+        double value = 0.0;
+        for (const auto& mode : weak_modes) {
+            const double coefficient = dot(mode, q);
+            value += 0.5 * strength * coefficient * coefficient;
+            if (gradient) {
+                for (std::size_t i = 0; i < state.size(); ++i)
+                    (*gradient)[i] += strength * coefficient * mode[i] /
+                        prior_scales[i];
+            }
+        }
+        return value;
+    }
 };
 
 double objective_on_frozen_grid(
@@ -802,7 +1022,8 @@ double objective_on_frozen_grid(
     std::size_t first_node,
     std::span<const ObservationSample> samples,
     std::span<const Observation> data,
-    std::span<const double> weights)
+    std::span<const double> weights,
+    const WeakModeRegularizer* regularizer)
 {
     const auto run = replay_fixed_grid(model, initial_state, truth, first_node);
     const auto predictions = observe(run, model, samples);
@@ -816,6 +1037,8 @@ double objective_on_frozen_grid(
             (rp * rp / (pressure_sigma_pa * pressure_sigma_pa) +
              rq * rq / (inlet_flow_sigma_kg_s * inlet_flow_sigma_kg_s));
     }
+    if (regularizer)
+        objective += regularizer->value_and_add_gradient(initial_state, nullptr);
     return objective;
 }
 
@@ -828,6 +1051,7 @@ LocalSolve linearize(
     std::span<const Observation> data,
     std::span<const double> weights,
     bool check_adjoint,
+    const WeakModeRegularizer* regularizer,
     std::span<const double> diagnostic_direction = {})
 {
     const auto run = replay_fixed_grid(model, initial_state, truth, first_node);
@@ -851,11 +1075,15 @@ LocalSolve linearize(
             rq * rq / (inlet_flow_sigma_kg_s * inlet_flow_sigma_kg_s);
     }
     objective = pressure_objective + flow_objective;
-    const auto gradient = sensitivity.weighted_transpose_apply(residual, weights);
+    auto gradient = sensitivity.weighted_transpose_apply(residual, weights);
+    const double regularization_objective = regularizer
+        ? regularizer->value_and_add_gradient(initial_state, &gradient) : 0.0;
+    objective += regularization_objective;
     double adjoint_defect = 0.0;
     double directional_pressure_response = 0.0;
     double directional_flow_response = 0.0;
-    std::array<double, anchor_times.size()> directional_state_gain{};
+    std::array<double, anchor_times.size()> directional_state_gain;
+    directional_state_gain.fill(std::numeric_limits<double>::quiet_NaN());
     if (check_adjoint) {
         asdole::Vector direction(diagnostic_direction.begin(), diagnostic_direction.end());
         const bool has_diagnostic_direction = !direction.empty();
@@ -890,6 +1118,7 @@ LocalSolve linearize(
             const double initial_direction_norm = norm(direction);
             if (initial_direction_norm > 0.0) {
                 for (std::size_t i = 0; i < anchor_times.size(); ++i) {
+                    if (anchor_times[i] > run.times.back()) continue;
                     const auto found = std::find_if(run.times.begin(), run.times.end(),
                         [time = anchor_times[i]](double value) {
                             return std::abs(value - time) <= 1.0e-8;
@@ -904,7 +1133,9 @@ LocalSolve linearize(
         }
     }
 
-    return {objective, pressure_objective, flow_objective, gradient, adjoint_defect,
+    return {objective, pressure_objective + flow_objective,
+            regularization_objective, pressure_objective, flow_objective,
+            gradient, adjoint_defect,
             directional_pressure_response, directional_flow_response,
             directional_state_gain};
 }
@@ -912,6 +1143,12 @@ LocalSolve linearize(
 struct FullHorizonFitResult {
     double initial_objective{};
     double final_objective{};
+    double initial_data_objective{};
+    double final_data_objective{};
+    double initial_regularization_objective{};
+    double final_regularization_objective{};
+    double weak_mode_regularization_strength{};
+    std::size_t regularized_weak_mode_count{};
     double initial_pressure_objective{};
     double initial_flow_objective{};
     double final_pressure_objective{};
@@ -934,6 +1171,7 @@ struct FullHorizonFitResult {
     double remaining_error_flow_cosine{};
     WeakSvdAnalysis remaining_error_weak_modes{};
     int accepted_iterations{};
+    int optimizer_iteration_limit{};
     int objective_evaluations{};
     int gradient_evaluations{};
     bool converged{};
@@ -945,11 +1183,47 @@ FullHorizonFitResult recover_full_horizon(
     const ForwardRun& truth,
     const std::vector<Observation>& truth_observations,
     std::span<const ObservationSample> samples,
-    std::span<const double> newton_guess)
+    std::span<const double> newton_guess,
+    const WindowAdequacyOptions& adequacy_options,
+    double weak_mode_regularization_strength,
+    int maximum_optimizer_iterations)
 {
     if (truth_observations.size() != samples.size() || truth.states.empty())
         throw std::invalid_argument("full-horizon truth and observations differ in size");
     const std::vector<double> weights(samples.size(), 1.0);
+    asdole::Vector prior_standard_deviations(newton_guess.size());
+    for (std::size_t i = 0; i < newton_guess.size(); ++i)
+        prior_standard_deviations[i] = adequacy_options.prior_relative_sigma *
+            std::max(1.0e-8, std::abs(newton_guess[i]));
+    WeakModeRegularizer regularizer;
+    regularizer.background.assign(newton_guess.begin(), newton_guess.end());
+    regularizer.prior_scales = prior_standard_deviations;
+    regularizer.strength = weak_mode_regularization_strength;
+    if (weak_mode_regularization_strength > 0.0) {
+        const auto background_run = replay_fixed_grid(model, newton_guess, truth, 0);
+        CompositeSensitivity background_sensitivity(model, background_run, samples, true);
+        const asdole::Vector zero_error(newton_guess.size(), 0.0);
+        const auto prior_scaled_svd = analyze_remaining_error_weak_modes(
+            background_sensitivity, weights, zero_error, samples,
+            prior_standard_deviations, adequacy_options, prior_standard_deviations);
+        if (!prior_scaled_svd.converged)
+            throw std::runtime_error(
+                "prior-scaled sensitivity SVD did not converge; refusing weak-mode penalty");
+        const double weak_sigma_cutoff = std::sqrt(std::max(
+            0.0, 1.0 / (adequacy_options.target_posterior_std_ratio *
+                        adequacy_options.target_posterior_std_ratio) - 1.0));
+        for (std::size_t i = 0; i < prior_scaled_svd.spectrum.size(); ++i) {
+            if (prior_scaled_svd.spectrum[i].singular_value <= weak_sigma_cutoff)
+                regularizer.weak_modes.push_back(prior_scaled_svd.right_modes[i]);
+        }
+        std::cerr << "prior-scaled weak-mode Tikhonov strength="
+                  << weak_mode_regularization_strength << " weak modes="
+                  << regularizer.weak_modes.size() << '/' << newton_guess.size()
+                  << " posterior-std cutoff="
+                  << adequacy_options.target_posterior_std_ratio << '\n';
+    }
+    const WeakModeRegularizer* active_regularizer =
+        weak_mode_regularization_strength > 0.0 ? &regularizer : nullptr;
     asdole::Vector estimate(newton_guess.begin(), newton_guess.end());
     int accepted_iterations = 0;
     int objective_evaluations = 0;
@@ -959,17 +1233,20 @@ FullHorizonFitResult recover_full_horizon(
     for (std::size_t i = 0; i < estimate.size(); ++i)
         newton_error[i] = estimate[i] - truth.states.front()[i];
     auto local = linearize(model, estimate, truth, 0,
-                           samples, truth_observations, weights, true, newton_error);
+                           samples, truth_observations, weights, true,
+                           active_regularizer, newton_error);
     ++gradient_evaluations;
     ++objective_evaluations;
     const double initial_objective = local.objective;
+    const double initial_data_objective = local.data_objective;
+    const double initial_regularization_objective = local.regularization_objective;
     const double initial_pressure_objective = local.pressure_objective;
     const double initial_flow_objective = local.flow_objective;
     const double initial_error_pressure_response = local.directional_pressure_response;
     const double initial_error_flow_response = local.directional_flow_response;
     const auto initial_error_state_gain = local.directional_state_gain;
     const double initial_gradient_norm = norm(local.gradient);
-    const double gradient_tolerance = 1.0e-5 * std::max(1.0, initial_gradient_norm);
+    const double gradient_tolerance = 1.0e-6 * std::max(1.0, initial_gradient_norm);
     const double adjoint_defect_at_initial = local.adjoint_defect;
 
     asdole::Vector probe(estimate.size());
@@ -984,9 +1261,11 @@ FullHorizonFitResult recover_full_horizon(
         minus[i] -= epsilon * probe[i];
     }
     const double plus_objective = objective_on_frozen_grid(
-        model, plus, truth, 0, samples, truth_observations, weights);
+        model, plus, truth, 0, samples, truth_observations, weights,
+        active_regularizer);
     const double minus_objective = objective_on_frozen_grid(
-        model, minus, truth, 0, samples, truth_observations, weights);
+        model, minus, truth, 0, samples, truth_observations, weights,
+        active_regularizer);
     objective_evaluations += 2;
     const double finite_difference = (plus_objective - minus_objective) /
         (2.0 * epsilon);
@@ -1056,7 +1335,7 @@ FullHorizonFitResult recover_full_horizon(
             try {
                 candidate_objective = objective_on_frozen_grid(
                     model, candidate, truth, 0, samples,
-                    truth_observations, weights);
+                    truth_observations, weights, active_regularizer);
             } catch (const std::exception& error) {
                 // Invalid trial states (for example, outside the PR density
                 // domain) are line-search rejections, not fatal regressions.
@@ -1081,7 +1360,8 @@ FullHorizonFitResult recover_full_horizon(
         ++accepted_iterations;
         estimate = std::move(accepted_candidate);
         auto next_local = linearize(model, estimate, truth, 0,
-                                    samples, truth_observations, weights, false);
+                                    samples, truth_observations, weights, false,
+                                    active_regularizer);
         ++gradient_evaluations;
         ++objective_evaluations;
         asdole::Vector s(estimate.size()), y(estimate.size());
@@ -1113,7 +1393,8 @@ FullHorizonFitResult recover_full_horizon(
     // each TLM/adjoint direction reuses its EOS and friction derivatives.
     CompositeSensitivity final_sensitivity(model, recovered, samples, true);
     auto remaining_error_weak_modes = analyze_remaining_error_weak_modes(
-        final_sensitivity, weights, remaining_error);
+        final_sensitivity, weights, remaining_error, samples,
+        prior_standard_deviations, adequacy_options);
     std::cerr << "direct one-sided Jacobi SVD converged="
               << (remaining_error_weak_modes.converged ? "yes" : "no")
               << " sweeps=" << remaining_error_weak_modes.sweeps
@@ -1124,12 +1405,22 @@ FullHorizonFitResult recover_full_horizon(
               << " unresolved dimension=" << remaining_error_weak_modes.unresolved_dimension
               << " relative cutoff=" << remaining_error_weak_modes.rank_relative_cutoff
               << '\n';
+    if (std::isfinite(remaining_error_weak_modes.earliest_adequate_horizon_s))
+        std::cerr << "prior-scaled window adequacy first met at "
+                  << remaining_error_weak_modes.earliest_adequate_horizon_s
+                  << " s (both mass and flow coverage targets met)\n";
+    else
+        std::cerr << "prior-scaled window adequacy target was not met by "
+                  << samples.back().time << " s\n";
     const double unresolved_component_norm =
         norm(remaining_error_weak_modes.unresolved_error_component);
+    remaining_error_weak_modes.unresolved_state_gain.fill(
+        std::numeric_limits<double>::quiet_NaN());
     if (unresolved_component_norm > 0.0) {
         const auto unresolved_tangent = final_sensitivity.apply_with_state_tangents(
             remaining_error_weak_modes.unresolved_error_component);
         for (std::size_t i = 0; i < anchor_times.size(); ++i) {
+            if (anchor_times[i] > recovered.times.back()) continue;
             const auto found = std::find_if(recovered.times.begin(), recovered.times.end(),
                 [time = anchor_times[i]](double value) {
                     return std::abs(value - time) <= 1.0e-8;
@@ -1191,6 +1482,8 @@ FullHorizonFitResult recover_full_horizon(
     };
     std::array<double, anchor_times.size()> anchor_errors{};
     for (std::size_t i = 0; i < anchor_times.size(); ++i) {
+        anchor_errors[i] = std::numeric_limits<double>::quiet_NaN();
+        if (anchor_times[i] > truth.times.back()) continue;
         const auto found = std::find_if(truth.times.begin(), truth.times.end(),
             [time = anchor_times[i]](double value) { return std::abs(value - time) <= 1.0e-8; });
         if (found == truth.times.end())
@@ -1201,6 +1494,12 @@ FullHorizonFitResult recover_full_horizon(
     FullHorizonFitResult result;
     result.initial_objective = initial_objective;
     result.final_objective = final_local.objective;
+    result.initial_data_objective = initial_data_objective;
+    result.final_data_objective = final_local.data_objective;
+    result.initial_regularization_objective = initial_regularization_objective;
+    result.final_regularization_objective = final_local.regularization_objective;
+    result.weak_mode_regularization_strength = weak_mode_regularization_strength;
+    result.regularized_weak_mode_count = regularizer.weak_modes.size();
     result.initial_pressure_objective = initial_pressure_objective;
     result.initial_flow_objective = initial_flow_objective;
     result.final_pressure_objective = final_local.pressure_objective;
@@ -1223,6 +1522,7 @@ FullHorizonFitResult recover_full_horizon(
     result.remaining_error_flow_cosine = remaining_error_flow_cosine;
     result.remaining_error_weak_modes = remaining_error_weak_modes;
     result.accepted_iterations = accepted_iterations;
+    result.optimizer_iteration_limit = maximum_optimizer_iterations;
     result.objective_evaluations = objective_evaluations;
     result.gradient_evaluations = gradient_evaluations;
     result.converged = converged;
@@ -1236,21 +1536,64 @@ int main(int argc, char** argv)
 {
     try {
         std::size_t cells = 100;
+        double horizon_s = final_time;
         std::filesystem::path spectrum_path =
             "results/short-transient-singular-spectrum.csv";
+        std::filesystem::path window_adequacy_path =
+            "results/short-transient-window-adequacy.csv";
+        WindowAdequacyOptions adequacy_options;
+        double weak_mode_regularization_strength = 1.0;
+        int maximum_optimizer_iterations = default_maximum_optimizer_iterations;
         for (int arg = 1; arg < argc; ++arg) {
             const std::string option = argv[arg];
             if (option == "--cells" && arg + 1 < argc) {
                 cells = static_cast<std::size_t>(std::stoul(argv[++arg]));
+            } else if (option == "--horizon-s" && arg + 1 < argc) {
+                horizon_s = std::stod(argv[++arg]);
             } else if (option == "--spectrum-csv" && arg + 1 < argc) {
                 spectrum_path = argv[++arg];
+            } else if (option == "--window-adequacy-csv" && arg + 1 < argc) {
+                window_adequacy_path = argv[++arg];
+            } else if (option == "--window-step-s" && arg + 1 < argc) {
+                adequacy_options.checkpoint_interval_s = std::stod(argv[++arg]);
+            } else if (option == "--prior-relative-sigma" && arg + 1 < argc) {
+                adequacy_options.prior_relative_sigma = std::stod(argv[++arg]);
+            } else if (option == "--target-relative-std" && arg + 1 < argc) {
+                adequacy_options.target_posterior_std_ratio = std::stod(argv[++arg]);
+            } else if (option == "--target-state-coverage" && arg + 1 < argc) {
+                adequacy_options.target_coordinate_coverage = std::stod(argv[++arg]);
+            } else if (option == "--weak-mode-regularization" && arg + 1 < argc) {
+                weak_mode_regularization_strength = std::stod(argv[++arg]);
+            } else if (option == "--max-iterations" && arg + 1 < argc) {
+                maximum_optimizer_iterations = std::stoi(argv[++arg]);
             } else {
                 throw std::invalid_argument(
                     "usage: pipe_short_transient_state_recovery [--cells N] "
-                    "[--spectrum-csv PATH]");
+                    "[--horizon-s S] "
+                    "[--spectrum-csv PATH] [--window-adequacy-csv PATH] "
+                    "[--window-step-s S] [--prior-relative-sigma F] "
+                    "[--target-relative-std F] [--target-state-coverage F] "
+                    "[--weak-mode-regularization F] [--max-iterations N]");
             }
         }
 
+        if (!std::isfinite(horizon_s) || horizon_s < 600.0)
+            throw std::invalid_argument(
+                "--horizon-s must be finite and at least 600 seconds");
+        if (!std::isfinite(adequacy_options.checkpoint_interval_s) ||
+            adequacy_options.checkpoint_interval_s <= 0.0 ||
+            !std::isfinite(adequacy_options.prior_relative_sigma) ||
+            adequacy_options.prior_relative_sigma <= 0.0 ||
+            !std::isfinite(adequacy_options.target_posterior_std_ratio) ||
+            adequacy_options.target_posterior_std_ratio <= 0.0 ||
+            adequacy_options.target_posterior_std_ratio > 1.0 ||
+            !std::isfinite(adequacy_options.target_coordinate_coverage) ||
+            adequacy_options.target_coordinate_coverage <= 0.0 ||
+            adequacy_options.target_coordinate_coverage > 1.0 ||
+            !std::isfinite(weak_mode_regularization_strength) ||
+            weak_mode_regularization_strength < 0.0 ||
+            maximum_optimizer_iterations <= 0)
+            throw std::invalid_argument("invalid window-adequacy option values");
         pipe_state::Configuration configuration;
         configuration.cells = cells;
         configuration.outlet_mass_flow = nominal_flow;
@@ -1270,14 +1613,15 @@ int main(int argc, char** argv)
         std::cerr << "generating transient truth on " << cells
                   << " cells with " << observation_interval
                   << " s observation spacing\n";
-        const auto truth = generate_truth(model, truth_initial_state);
+        const auto truth = generate_truth(model, truth_initial_state, false, horizon_s);
         std::cerr << "truth accepted_steps=" << truth.accepted_steps
                   << " rejected_steps=" << truth.rejected_steps << '\n';
-        const auto samples = observation_samples(truth);
+        const auto samples = observation_samples(truth, horizon_s);
         const auto data = observe(truth, model, samples);
-        std::cerr << "starting one transient state update from the Newton state\n";
+        std::cerr << "starting transient state optimization from the Newton state\n";
         const auto fit = recover_full_horizon(
-            model, truth, data, samples, nominal_state);
+            model, truth, data, samples, nominal_state, adequacy_options,
+            weak_mode_regularization_strength, maximum_optimizer_iterations);
 
         const bool passed = truth.accepted_steps > 0 &&
             fit.accepted_iterations > 0 && !fit.line_search_failed &&
@@ -1290,18 +1634,26 @@ int main(int argc, char** argv)
         std::cout << std::setprecision(12)
                   << "cells,initial_state_dimension,prehistory_steps,truth_nodes,accepted_steps,"
                      "rejected_steps,observation_interval_s,observation_count,horizon_s,"
+                     "window_adequacy_first_met_s,window_prior_relative_sigma,"
+                     "window_target_relative_std,window_target_state_coverage,"
                      "newton_guess_state_error,initial_objective,final_objective,"
+                     "initial_data_objective,final_data_objective,"
+                     "initial_regularization_objective,final_regularization_objective,"
+                     "weak_mode_regularization_strength,regularized_weak_mode_count,"
                      "initial_pressure_objective,initial_flow_objective,"
                      "final_pressure_objective,final_flow_objective,"
                      "initial_gradient_norm,final_gradient_norm,accepted_iterations,"
-                     "objective_evaluations,gradient_evaluations,status,"
+                     "objective_evaluations,gradient_evaluations,optimizer_iteration_limit,status,"
                      "recovered_t0_state_error,"
                      "state_error_150s,state_error_300s,state_error_450s,state_error_600s,"
+                     "state_error_900s,state_error_1200s,state_error_1500s,state_error_1800s,"
                      "adjoint_dot_defect,gradient_fd_relative_error,"
                      "newton_error_pressure_whitened_response_norm,"
                      "newton_error_flow_whitened_response_norm,"
                      "newton_error_state_gain_150s,newton_error_state_gain_300s,"
                      "newton_error_state_gain_450s,newton_error_state_gain_600s,"
+                     "newton_error_state_gain_900s,newton_error_state_gain_1200s,"
+                     "newton_error_state_gain_1500s,newton_error_state_gain_1800s,"
                      "remaining_error_pressure_tlm_norm,remaining_error_flow_tlm_norm,"
                      "final_pressure_residual_norm,final_flow_residual_norm,"
                      "remaining_error_pressure_cosine,remaining_error_flow_cosine,"
@@ -1312,6 +1664,8 @@ int main(int argc, char** argv)
                      "remaining_error_projection_onto_unresolved_subspace,"
                      "unresolved_error_state_gain_150s,unresolved_error_state_gain_300s,"
                      "unresolved_error_state_gain_450s,unresolved_error_state_gain_600s,"
+                     "unresolved_error_state_gain_900s,unresolved_error_state_gain_1200s,"
+                     "unresolved_error_state_gain_1500s,unresolved_error_state_gain_1800s,"
                      "remaining_error_projection_onto_three_weak_right_singular_vectors,"
                      "weak_mode_1_sigma,weak_mode_1_sigma_ratio,"
                      "weak_mode_1_left_residual_norm,weak_mode_1_right_residual_norm,"
@@ -1329,13 +1683,23 @@ int main(int argc, char** argv)
                   << prehistory.accepted_steps << ',' << truth.times.size() << ','
                   << truth.accepted_steps << ',' << truth.rejected_steps << ','
                   << observation_interval << ',' << samples.size() << ','
-                  << truth.times.back() << ',' << fit.newton_guess_relative_error << ','
+                  << truth.times.back() << ','
+                  << fit.remaining_error_weak_modes.earliest_adequate_horizon_s << ','
+                  << adequacy_options.prior_relative_sigma << ','
+                  << adequacy_options.target_posterior_std_ratio << ','
+                  << adequacy_options.target_coordinate_coverage << ','
+                  << fit.newton_guess_relative_error << ','
                   << fit.initial_objective << ',' << fit.final_objective << ','
+                  << fit.initial_data_objective << ',' << fit.final_data_objective << ','
+                  << fit.initial_regularization_objective << ','
+                  << fit.final_regularization_objective << ','
+                  << fit.weak_mode_regularization_strength << ','
+                  << fit.regularized_weak_mode_count << ','
                   << fit.initial_pressure_objective << ',' << fit.initial_flow_objective << ','
                   << fit.final_pressure_objective << ',' << fit.final_flow_objective << ','
                   << fit.initial_gradient_norm << ',' << fit.final_gradient_norm << ','
                   << fit.accepted_iterations << ',' << fit.objective_evaluations << ','
-                  << fit.gradient_evaluations << ','
+                  << fit.gradient_evaluations << ',' << fit.optimizer_iteration_limit << ','
                   << (fit.converged ? "converged" :
                       (fit.line_search_failed ? "line_search_failed" : "max_iterations")) << ','
                   << fit.recovered_initial_state_relative_error << ','
@@ -1343,6 +1707,10 @@ int main(int argc, char** argv)
                   << fit.anchor_state_relative_errors[1] << ','
                   << fit.anchor_state_relative_errors[2] << ','
                   << fit.anchor_state_relative_errors[3] << ','
+                  << fit.anchor_state_relative_errors[4] << ','
+                  << fit.anchor_state_relative_errors[5] << ','
+                  << fit.anchor_state_relative_errors[6] << ','
+                  << fit.anchor_state_relative_errors[7] << ','
                   << fit.adjoint_defect << ',' << fit.gradient_fd_error << ','
                   << fit.initial_error_pressure_response << ','
                   << fit.initial_error_flow_response << ','
@@ -1350,6 +1718,10 @@ int main(int argc, char** argv)
                   << fit.initial_error_state_gain[1] << ','
                   << fit.initial_error_state_gain[2] << ','
                   << fit.initial_error_state_gain[3] << ','
+                  << fit.initial_error_state_gain[4] << ','
+                  << fit.initial_error_state_gain[5] << ','
+                  << fit.initial_error_state_gain[6] << ','
+                  << fit.initial_error_state_gain[7] << ','
                   << fit.remaining_error_pressure_tlm_norm << ','
                   << fit.remaining_error_flow_tlm_norm << ','
                   << fit.final_pressure_residual_norm << ','
@@ -1369,6 +1741,10 @@ int main(int argc, char** argv)
                   << fit.remaining_error_weak_modes.unresolved_state_gain[1] << ','
                   << fit.remaining_error_weak_modes.unresolved_state_gain[2] << ','
                   << fit.remaining_error_weak_modes.unresolved_state_gain[3] << ','
+                  << fit.remaining_error_weak_modes.unresolved_state_gain[4] << ','
+                  << fit.remaining_error_weak_modes.unresolved_state_gain[5] << ','
+                  << fit.remaining_error_weak_modes.unresolved_state_gain[6] << ','
+                  << fit.remaining_error_weak_modes.unresolved_state_gain[7] << ','
                   << fit.remaining_error_weak_modes.projection_onto_three_weak_modes;
         for (std::size_t i = 0; i < std::min<std::size_t>(3,
                  fit.remaining_error_weak_modes.spectrum.size()); ++i) {
@@ -1407,6 +1783,35 @@ int main(int argc, char** argv)
                                      spectrum_path.string());
         std::cerr << "full singular spectrum written to "
                   << spectrum_path.string() << '\n';
+
+        if (!window_adequacy_path.parent_path().empty())
+            std::filesystem::create_directories(window_adequacy_path.parent_path());
+        std::ofstream window_file(window_adequacy_path);
+        if (!window_file)
+            throw std::runtime_error("could not open window-adequacy output: " +
+                                     window_adequacy_path.string());
+        window_file << std::setprecision(17)
+                    << "window_s,observation_count,prior_relative_sigma,"
+                       "overall_rms_posterior_std_ratio,"
+                       "cell_mass_rms_posterior_std_ratio,flow_rms_posterior_std_ratio,"
+                       "cell_mass_fraction_below_target,flow_fraction_below_target,"
+                       "target_posterior_std_ratio,target_coordinate_coverage,adequate\n";
+        for (const auto& point : fit.remaining_error_weak_modes.window_adequacy)
+            window_file << point.horizon_s << ',' << point.observation_count << ','
+                        << adequacy_options.prior_relative_sigma << ','
+                        << point.overall_rms_posterior_std_ratio << ','
+                        << point.mass_rms_posterior_std_ratio << ','
+                        << point.flow_rms_posterior_std_ratio << ','
+                        << point.mass_coordinate_coverage << ','
+                        << point.flow_coordinate_coverage << ','
+                        << adequacy_options.target_posterior_std_ratio << ','
+                        << adequacy_options.target_coordinate_coverage << ','
+                        << (point.adequate ? 1 : 0) << '\n';
+        if (!window_file)
+            throw std::runtime_error("failed while writing window-adequacy output: " +
+                                     window_adequacy_path.string());
+        std::cerr << "window adequacy profile written to "
+                  << window_adequacy_path.string() << '\n';
         if (!passed)
             throw std::runtime_error(
                 "transient update failed to improve the objective or derivative checks");
