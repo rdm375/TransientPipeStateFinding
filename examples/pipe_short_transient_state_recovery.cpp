@@ -1141,6 +1141,7 @@ LocalSolve linearize(
 }
 
 struct FullHorizonFitResult {
+    asdole::Vector recovered_initial_state;
     double initial_objective{};
     double final_objective{};
     double initial_data_objective{};
@@ -1186,7 +1187,8 @@ FullHorizonFitResult recover_full_horizon(
     std::span<const double> newton_guess,
     const WindowAdequacyOptions& adequacy_options,
     double weak_mode_regularization_strength,
-    int maximum_optimizer_iterations)
+    int maximum_optimizer_iterations,
+    const std::filesystem::path& recovered_state_output)
 {
     if (truth_observations.size() != samples.size() || truth.states.empty())
         throw std::invalid_argument("full-horizon truth and observations differ in size");
@@ -1382,6 +1384,22 @@ FullHorizonFitResult recover_full_horizon(
                   << " gradient_norm=" << norm(local.gradient) << '\n';
     }
 
+    if (!recovered_state_output.empty()) {
+        if (!recovered_state_output.parent_path().empty())
+            std::filesystem::create_directories(recovered_state_output.parent_path());
+        std::ofstream state_file(recovered_state_output);
+        if (!state_file)
+            throw std::runtime_error("could not open recovered-state output: " +
+                                     recovered_state_output.string());
+        state_file << std::setprecision(17);
+        for (double value : estimate) state_file << value << '\n';
+        if (!state_file)
+            throw std::runtime_error("failed writing recovered-state output: " +
+                                     recovered_state_output.string());
+        std::cerr << "recovered scaled initial state written before final sensitivity analysis to "
+                  << recovered_state_output.string() << '\n';
+    }
+
     const auto& final_local = local;
     converged = converged || norm(final_local.gradient) <= gradient_tolerance;
     const auto recovered = replay_fixed_grid(model, estimate, truth, 0);
@@ -1492,6 +1510,7 @@ FullHorizonFitResult recover_full_horizon(
         anchor_errors[i] = relative_state_error(recovered.states[node], truth.states[node]);
     }
     FullHorizonFitResult result;
+    result.recovered_initial_state = estimate;
     result.initial_objective = initial_objective;
     result.final_objective = final_local.objective;
     result.initial_data_objective = initial_data_objective;
@@ -1508,6 +1527,7 @@ FullHorizonFitResult recover_full_horizon(
     result.final_gradient_norm = norm(final_local.gradient);
     result.newton_guess_relative_error = relative_state_error(newton_guess, truth.states.front());
     result.recovered_initial_state_relative_error = relative_state_error(estimate, truth.states.front());
+    result.recovered_initial_state = estimate;
     result.anchor_state_relative_errors = anchor_errors;
     result.adjoint_defect = std::max(adjoint_defect_at_initial, final_local.adjoint_defect);
     result.gradient_fd_error = gradient_fd_error;
@@ -1530,6 +1550,510 @@ FullHorizonFitResult recover_full_horizon(
     return result;
 }
 
+struct LowRankKalmanSmootherResult {
+    asdole::Vector initial_state;
+    std::size_t prior_rank{};
+    double prior_relative_sigma{};
+    double prior_data_objective{};
+    double posterior_data_objective{};
+    double initial_state_error{};
+    double distance_from_batch_adjoint{};
+};
+
+std::vector<asdole::Vector> make_low_rank_prior_modes(
+    const pipe_state::IsothermalPipeModel& model,
+    std::span<const double> background,
+    double prior_relative_sigma)
+{
+    constexpr std::size_t maximum_spatial_modes = 5;
+    const std::size_t cells = model.configuration().cells;
+    const std::size_t spatial_modes = std::min(maximum_spatial_modes, cells);
+    const double pi = std::acos(-1.0);
+    const double modal_scale = std::sqrt(
+        static_cast<double>(cells) / static_cast<double>(spatial_modes));
+    std::vector<asdole::Vector> modes;
+    modes.reserve(2 * spatial_modes);
+    for (std::size_t family = 0; family < 2; ++family) {
+        for (std::size_t wave = 0; wave < spatial_modes; ++wave) {
+            asdole::Vector mode(model.state_size(), 0.0);
+            const double shape_scale =
+                (wave == 0 ? 1.0 : std::sqrt(2.0)) / std::sqrt(static_cast<double>(cells));
+            for (std::size_t cell = 0; cell < cells; ++cell) {
+                const double shape = shape_scale * std::cos(
+                    pi * static_cast<double>(wave) *
+                    (static_cast<double>(cell) + 0.5) / static_cast<double>(cells));
+                const std::size_t state_index = family * cells + cell;
+                const double marginal_prior_sigma = prior_relative_sigma *
+                    std::max(1.0e-8, std::abs(background[state_index]));
+                mode[state_index] = modal_scale * marginal_prior_sigma * shape;
+            }
+            modes.push_back(std::move(mode));
+        }
+    }
+    return modes;
+}
+
+// One linearized, fixed-interval Kalman smoother update for the initial state.
+// The prior covariance is represented by ten smooth pressure/flow modes, and
+// the entire boundary-only observation window is assimilated at once.
+LowRankKalmanSmootherResult low_rank_kalman_smoother(
+    const pipe_state::IsothermalPipeModel& model,
+    const ForwardRun& reference,
+    std::span<const ObservationSample> samples,
+    std::span<const Observation> data,
+    std::span<const double> background,
+    std::span<const double> batch_adjoint_state,
+    double prior_relative_sigma)
+{
+    if (data.size() != samples.size() || background.size() != model.state_size() ||
+        batch_adjoint_state.size() != model.state_size())
+        throw std::invalid_argument("low-rank smoother input dimensions differ");
+    if (!std::isfinite(prior_relative_sigma) || prior_relative_sigma <= 0.0)
+        throw std::invalid_argument("low-rank smoother prior sigma must be finite and positive");
+
+    auto modes = make_low_rank_prior_modes(model, background, prior_relative_sigma);
+    const std::size_t rank = modes.size();
+    const std::size_t observations = 2 * samples.size();
+    const auto background_run = replay_fixed_grid(model, background, reference, 0);
+    const auto background_observations = observe(background_run, model, samples);
+    CompositeSensitivity sensitivity(model, background_run, samples, true);
+
+    asdole::Vector whitened_residual(observations);
+    for (std::size_t k = 0; k < samples.size(); ++k) {
+        whitened_residual[2 * k] =
+            (data[k].outlet_pressure - background_observations[k].outlet_pressure) /
+            pressure_sigma_pa;
+        whitened_residual[2 * k + 1] =
+            (data[k].inlet_flow - background_observations[k].inlet_flow) /
+            inlet_flow_sigma_kg_s;
+    }
+
+    std::vector<asdole::Vector> whitened_responses;
+    whitened_responses.reserve(rank);
+    for (const auto& mode : modes) {
+        auto response = sensitivity.apply(mode);
+        for (std::size_t k = 0; k < samples.size(); ++k) {
+            response[2 * k] /= pressure_sigma_pa;
+            response[2 * k + 1] /= inlet_flow_sigma_kg_s;
+        }
+        whitened_responses.push_back(std::move(response));
+    }
+
+    // Solve (I + U^T H^T R^-1 H U) w = U^T H^T R^-1 (y - h(x_b))
+    // in the ten-dimensional prior space.
+    std::vector<double> normal(rank * rank, 0.0);
+    std::vector<double> rhs(rank, 0.0);
+    for (std::size_t i = 0; i < rank; ++i) {
+        normal[i * rank + i] = 1.0;
+        rhs[i] = dot(whitened_responses[i], whitened_residual);
+        for (std::size_t j = 0; j < rank; ++j)
+            normal[i * rank + j] += dot(whitened_responses[i], whitened_responses[j]);
+    }
+
+    std::vector<double> lower(rank * rank, 0.0);
+    for (std::size_t i = 0; i < rank; ++i) {
+        for (std::size_t j = 0; j <= i; ++j) {
+            double value = normal[i * rank + j];
+            for (std::size_t k = 0; k < j; ++k)
+                value -= lower[i * rank + k] * lower[j * rank + k];
+            if (i == j) {
+                if (!(value > 0.0) || !std::isfinite(value))
+                    throw std::runtime_error("low-rank Kalman innovation matrix is not positive definite");
+                lower[i * rank + j] = std::sqrt(value);
+            } else {
+                lower[i * rank + j] = value / lower[j * rank + j];
+            }
+        }
+    }
+    std::vector<double> forward(rank, 0.0), weights(rank, 0.0);
+    for (std::size_t i = 0; i < rank; ++i) {
+        double value = rhs[i];
+        for (std::size_t j = 0; j < i; ++j)
+            value -= lower[i * rank + j] * forward[j];
+        forward[i] = value / lower[i * rank + i];
+    }
+    for (std::size_t reverse = rank; reverse > 0; --reverse) {
+        const std::size_t i = reverse - 1;
+        double value = forward[i];
+        for (std::size_t j = i + 1; j < rank; ++j)
+            value -= lower[j * rank + i] * weights[j];
+        weights[i] = value / lower[i * rank + i];
+    }
+
+    asdole::Vector posterior(background.begin(), background.end());
+    for (std::size_t mode = 0; mode < rank; ++mode)
+        for (std::size_t state = 0; state < posterior.size(); ++state)
+            posterior[state] += modes[mode][state] * weights[mode];
+
+    const auto posterior_run = replay_fixed_grid(model, posterior, reference, 0);
+    const auto posterior_observations = observe(posterior_run, model, samples);
+    auto data_objective = [](std::span<const Observation> predicted,
+                             std::span<const Observation> observed) {
+        double value = 0.0;
+        for (std::size_t k = 0; k < predicted.size(); ++k) {
+            const double pressure_residual =
+                (predicted[k].outlet_pressure - observed[k].outlet_pressure) /
+                pressure_sigma_pa;
+            const double flow_residual =
+                (predicted[k].inlet_flow - observed[k].inlet_flow) /
+                inlet_flow_sigma_kg_s;
+            value += 0.5 * (pressure_residual * pressure_residual +
+                            flow_residual * flow_residual);
+        }
+        return value;
+    };
+    auto relative_error = [](std::span<const double> value,
+                             std::span<const double> truth) {
+        asdole::Vector difference(value.size());
+        for (std::size_t i = 0; i < value.size(); ++i)
+            difference[i] = value[i] - truth[i];
+        return norm(difference) / std::max(1.0e-30, norm(truth));
+    };
+
+    const double prior_objective = data_objective(background_observations, data);
+    const double posterior_objective = data_objective(posterior_observations, data);
+    const double state_error = relative_error(posterior, reference.states.front());
+    const double batch_distance = relative_error(posterior, batch_adjoint_state);
+    return {std::move(posterior), rank, prior_relative_sigma,
+            prior_objective, posterior_objective,
+            state_error, batch_distance};
+}
+
+struct SequentialEnsembleResult {
+    std::size_t prior_rank{};
+    std::size_t ensemble_size{};
+    std::size_t forecast_substeps{};
+    double prior_relative_sigma{};
+    double initial_error_after_first_observation{};
+    double smoothed_initial_state_error{};
+    double distance_from_batch_adjoint{};
+    double smoothed_data_objective{};
+    double final_filtered_state_error{};
+};
+
+struct SymmetricEigenResult {
+    std::vector<double> values;
+    std::vector<double> vectors;
+};
+
+SymmetricEigenResult symmetric_jacobi_eigen(
+    std::vector<double> matrix, std::size_t dimension)
+{
+    if (matrix.size() != dimension * dimension || dimension == 0)
+        throw std::invalid_argument("symmetric eigensystem dimensions differ");
+    std::vector<double> vectors(dimension * dimension, 0.0);
+    for (std::size_t i = 0; i < dimension; ++i)
+        vectors[i * dimension + i] = 1.0;
+
+    bool converged = false;
+    for (std::size_t sweep = 0; sweep < 100; ++sweep) {
+        double maximum_diagonal = 1.0;
+        double maximum_off_diagonal = 0.0;
+        for (std::size_t i = 0; i < dimension; ++i) {
+            maximum_diagonal = std::max(
+                maximum_diagonal, std::abs(matrix[i * dimension + i]));
+            for (std::size_t j = i + 1; j < dimension; ++j)
+                maximum_off_diagonal = std::max(
+                    maximum_off_diagonal, std::abs(matrix[i * dimension + j]));
+        }
+        if (maximum_off_diagonal <= 1.0e-13 * maximum_diagonal) {
+            converged = true;
+            break;
+        }
+
+        const double threshold = 1.0e-15 * maximum_diagonal;
+        for (std::size_t p = 0; p < dimension; ++p) {
+            for (std::size_t q = p + 1; q < dimension; ++q) {
+                const double apq = matrix[p * dimension + q];
+                if (std::abs(apq) <= threshold) continue;
+                const double app = matrix[p * dimension + p];
+                const double aqq = matrix[q * dimension + q];
+                const double tau = (aqq - app) / (2.0 * apq);
+                const double tangent = std::copysign(
+                    1.0 / (std::abs(tau) + std::sqrt(1.0 + tau * tau)), tau);
+                const double cosine = 1.0 / std::sqrt(1.0 + tangent * tangent);
+                const double sine = tangent * cosine;
+
+                for (std::size_t k = 0; k < dimension; ++k) {
+                    if (k == p || k == q) continue;
+                    const double akp = matrix[k * dimension + p];
+                    const double akq = matrix[k * dimension + q];
+                    const double new_kp = cosine * akp - sine * akq;
+                    const double new_kq = sine * akp + cosine * akq;
+                    matrix[k * dimension + p] = new_kp;
+                    matrix[p * dimension + k] = new_kp;
+                    matrix[k * dimension + q] = new_kq;
+                    matrix[q * dimension + k] = new_kq;
+                }
+                matrix[p * dimension + p] = app - tangent * apq;
+                matrix[q * dimension + q] = aqq + tangent * apq;
+                matrix[p * dimension + q] = 0.0;
+                matrix[q * dimension + p] = 0.0;
+
+                for (std::size_t k = 0; k < dimension; ++k) {
+                    const double vkp = vectors[k * dimension + p];
+                    const double vkq = vectors[k * dimension + q];
+                    vectors[k * dimension + p] = cosine * vkp - sine * vkq;
+                    vectors[k * dimension + q] = sine * vkp + cosine * vkq;
+                }
+            }
+        }
+    }
+    if (!converged)
+        throw std::runtime_error("ensemble transform eigensolve did not converge");
+
+    std::vector<double> values(dimension);
+    for (std::size_t i = 0; i < dimension; ++i) {
+        values[i] = matrix[i * dimension + i];
+        if (!(values[i] > 0.0) || !std::isfinite(values[i]))
+            throw std::runtime_error("ensemble transform matrix is not positive definite");
+    }
+    return {std::move(values), std::move(vectors)};
+}
+
+Observation observe_state(
+    const pipe_state::IsothermalPipeModel& model,
+    std::span<const double> scaled_state)
+{
+    const auto physical_state = model.unscale_state(scaled_state);
+    const auto decoded = model.decode(physical_state);
+    return {decoded.pressure.back(), decoded.flow.front()};
+}
+
+void ensemble_transform_analysis(
+    const pipe_state::IsothermalPipeModel& model,
+    std::vector<asdole::Vector>& state_ensemble,
+    std::vector<asdole::Vector>& initial_ensemble,
+    const Observation& measurement)
+{
+    if (state_ensemble.size() < 2 || state_ensemble.size() != initial_ensemble.size())
+        throw std::invalid_argument("ensemble analysis requires matching ensembles");
+    const std::size_t members = state_ensemble.size();
+    const std::size_t state_size = model.state_size();
+    for (std::size_t member = 0; member < members; ++member) {
+        if (state_ensemble[member].size() != state_size ||
+            initial_ensemble[member].size() != state_size)
+            throw std::invalid_argument("ensemble member has the wrong pipe-state size");
+    }
+
+    asdole::Vector state_mean(state_size, 0.0);
+    asdole::Vector initial_mean(state_size, 0.0);
+    std::vector<Observation> predicted(members);
+    double pressure_mean = 0.0;
+    double flow_mean = 0.0;
+    for (std::size_t member = 0; member < members; ++member) {
+        for (std::size_t i = 0; i < state_size; ++i) {
+            state_mean[i] += state_ensemble[member][i] / static_cast<double>(members);
+            initial_mean[i] += initial_ensemble[member][i] / static_cast<double>(members);
+        }
+        predicted[member] = observe_state(model, state_ensemble[member]);
+        pressure_mean += predicted[member].outlet_pressure / static_cast<double>(members);
+        flow_mean += predicted[member].inlet_flow / static_cast<double>(members);
+    }
+
+    std::vector<asdole::Vector> state_anomalies(members, asdole::Vector(state_size));
+    std::vector<asdole::Vector> initial_anomalies(members, asdole::Vector(state_size));
+    std::vector<double> pressure_anomalies(members), flow_anomalies(members);
+    for (std::size_t member = 0; member < members; ++member) {
+        for (std::size_t i = 0; i < state_size; ++i) {
+            state_anomalies[member][i] = state_ensemble[member][i] - state_mean[i];
+            initial_anomalies[member][i] = initial_ensemble[member][i] - initial_mean[i];
+        }
+        pressure_anomalies[member] = predicted[member].outlet_pressure - pressure_mean;
+        flow_anomalies[member] = predicted[member].inlet_flow - flow_mean;
+    }
+
+    const double denominator = static_cast<double>(members - 1);
+    std::vector<double> information(members * members, 0.0);
+    std::vector<double> rhs(members, 0.0);
+    const double pressure_innovation = measurement.outlet_pressure - pressure_mean;
+    const double flow_innovation = measurement.inlet_flow - flow_mean;
+    for (std::size_t i = 0; i < members; ++i) {
+        rhs[i] = (pressure_anomalies[i] * pressure_innovation /
+                      (pressure_sigma_pa * pressure_sigma_pa) +
+                  flow_anomalies[i] * flow_innovation /
+                      (inlet_flow_sigma_kg_s * inlet_flow_sigma_kg_s)) / denominator;
+        for (std::size_t j = 0; j < members; ++j) {
+            information[i * members + j] = (i == j ? 1.0 : 0.0) +
+                (pressure_anomalies[i] * pressure_anomalies[j] /
+                     (pressure_sigma_pa * pressure_sigma_pa) +
+                 flow_anomalies[i] * flow_anomalies[j] /
+                     (inlet_flow_sigma_kg_s * inlet_flow_sigma_kg_s)) / denominator;
+        }
+    }
+
+    const auto eig = symmetric_jacobi_eigen(std::move(information), members);
+    std::vector<double> weights(members, 0.0);
+    std::vector<double> transform(members * members, 0.0);
+    for (std::size_t mode = 0; mode < members; ++mode) {
+        double projected_rhs = 0.0;
+        for (std::size_t i = 0; i < members; ++i)
+            projected_rhs += eig.vectors[i * members + mode] * rhs[i];
+        const double inverse_eigenvalue = 1.0 / eig.values[mode];
+        const double inverse_sqrt_eigenvalue = 1.0 / std::sqrt(eig.values[mode]);
+        for (std::size_t i = 0; i < members; ++i) {
+            weights[i] += eig.vectors[i * members + mode] *
+                projected_rhs * inverse_eigenvalue;
+            for (std::size_t j = 0; j < members; ++j)
+                transform[i * members + j] +=
+                    eig.vectors[i * members + mode] * inverse_sqrt_eigenvalue *
+                    eig.vectors[j * members + mode];
+        }
+    }
+
+    asdole::Vector updated_state_mean = state_mean;
+    asdole::Vector updated_initial_mean = initial_mean;
+    for (std::size_t member = 0; member < members; ++member) {
+        for (std::size_t i = 0; i < state_size; ++i) {
+            updated_state_mean[i] += state_anomalies[member][i] * weights[member];
+            updated_initial_mean[i] += initial_anomalies[member][i] * weights[member];
+        }
+    }
+
+    std::vector<asdole::Vector> updated_states(members, asdole::Vector(state_size));
+    std::vector<asdole::Vector> updated_initials(members, asdole::Vector(state_size));
+    for (std::size_t member = 0; member < members; ++member) {
+        for (std::size_t i = 0; i < state_size; ++i) {
+            double state_anomaly = 0.0;
+            double initial_anomaly = 0.0;
+            for (std::size_t source = 0; source < members; ++source) {
+                const double weight = transform[source * members + member];
+                state_anomaly += state_anomalies[source][i] * weight;
+                initial_anomaly += initial_anomalies[source][i] * weight;
+            }
+            updated_states[member][i] = updated_state_mean[i] + state_anomaly;
+            updated_initials[member][i] = updated_initial_mean[i] + initial_anomaly;
+        }
+    }
+    state_ensemble = std::move(updated_states);
+    initial_ensemble = std::move(updated_initials);
+}
+
+void advance_ensemble(
+    const pipe_state::IsothermalPipeModel& model,
+    std::vector<asdole::Vector>& ensemble,
+    double start_time,
+    double end_time,
+    std::size_t forecast_substeps)
+{
+    if (!(end_time > start_time))
+        throw std::invalid_argument("ensemble propagation interval must be positive");
+    if (forecast_substeps == 0)
+        throw std::invalid_argument("filter forecast substeps must be positive");
+    double time = start_time;
+    while (time < end_time - 1.0e-10) {
+        double stop_time = end_time;
+        if (pulse_start > time + 1.0e-10)
+            stop_time = std::min(stop_time, pulse_start);
+        if (pulse_end > time + 1.0e-10)
+            stop_time = std::min(stop_time, pulse_end);
+        const double segment_size = stop_time - time;
+        const double maximum_step = observation_interval /
+            static_cast<double>(forecast_substeps);
+        const auto steps = std::max<std::size_t>(
+            1, static_cast<std::size_t>(std::ceil(
+                   segment_size / maximum_step - 1.0e-12)));
+        const double step_size = segment_size / static_cast<double>(steps);
+        auto stepper = make_stepper(model, flow_at(time));
+        for (std::size_t step = 0; step < steps; ++step)
+            for (auto& member : ensemble)
+                member = stepper.step(member, step_size).step.state;
+        time = stop_time;
+    }
+}
+
+SequentialEnsembleResult sequential_ensemble_filter_smoother(
+    const pipe_state::IsothermalPipeModel& model,
+    const ForwardRun& reference,
+    std::span<const ObservationSample> samples,
+    std::span<const Observation> data,
+    std::span<const double> background,
+    std::span<const double> batch_adjoint_state,
+    double prior_relative_sigma,
+    std::size_t forecast_substeps)
+{
+    if (samples.empty() || samples.size() != data.size() ||
+        background.size() != model.state_size() ||
+        batch_adjoint_state.size() != model.state_size())
+        throw std::invalid_argument("sequential ensemble smoother input dimensions differ");
+    if (forecast_substeps == 0)
+        throw std::invalid_argument("filter forecast substeps must be positive");
+    const auto modes = make_low_rank_prior_modes(model, background, prior_relative_sigma);
+    const std::size_t rank = modes.size();
+    const std::size_t members = 2 * rank + 1;
+    const double pair_scale = std::sqrt(static_cast<double>(rank));
+
+    std::vector<asdole::Vector> initial_ensemble;
+    initial_ensemble.reserve(members);
+    initial_ensemble.emplace_back(background.begin(), background.end());
+    for (const auto& mode : modes) {
+        asdole::Vector plus(background.begin(), background.end());
+        asdole::Vector minus(background.begin(), background.end());
+        for (std::size_t i = 0; i < background.size(); ++i) {
+            plus[i] += pair_scale * mode[i];
+            minus[i] -= pair_scale * mode[i];
+        }
+        initial_ensemble.push_back(std::move(plus));
+        initial_ensemble.push_back(std::move(minus));
+    }
+    std::vector<asdole::Vector> state_ensemble = initial_ensemble;
+
+    ensemble_transform_analysis(
+        model, state_ensemble, initial_ensemble, data.front());
+    const auto first_filtered_initial = [&]() {
+        asdole::Vector mean(model.state_size(), 0.0);
+        for (const auto& member : initial_ensemble)
+            for (std::size_t i = 0; i < mean.size(); ++i)
+                mean[i] += member[i] / static_cast<double>(members);
+        return mean;
+    }();
+
+    for (std::size_t sample = 1; sample < samples.size(); ++sample) {
+        advance_ensemble(model, state_ensemble,
+                         samples[sample - 1].time, samples[sample].time,
+                         forecast_substeps);
+        ensemble_transform_analysis(
+            model, state_ensemble, initial_ensemble, data[sample]);
+    }
+
+    auto ensemble_mean = [state_size = model.state_size(), members](
+                             const std::vector<asdole::Vector>& ensemble) {
+        asdole::Vector mean(state_size, 0.0);
+        for (const auto& member : ensemble)
+            for (std::size_t i = 0; i < state_size; ++i)
+                mean[i] += member[i] / static_cast<double>(members);
+        return mean;
+    };
+    const auto smoothed_initial = ensemble_mean(initial_ensemble);
+    const auto filtered_final = ensemble_mean(state_ensemble);
+    const auto smoother_run = replay_fixed_grid(model, smoothed_initial, reference, 0);
+    const auto smoother_observations = observe(smoother_run, model, samples);
+    double smoothed_objective = 0.0;
+    for (std::size_t sample = 0; sample < data.size(); ++sample) {
+        const double pressure_residual =
+            (smoother_observations[sample].outlet_pressure - data[sample].outlet_pressure) /
+            pressure_sigma_pa;
+        const double flow_residual =
+            (smoother_observations[sample].inlet_flow - data[sample].inlet_flow) /
+            inlet_flow_sigma_kg_s;
+        smoothed_objective += 0.5 * (pressure_residual * pressure_residual +
+                                    flow_residual * flow_residual);
+    }
+    auto relative_error = [](std::span<const double> estimate,
+                             std::span<const double> truth) {
+        asdole::Vector difference(estimate.size());
+        for (std::size_t i = 0; i < estimate.size(); ++i)
+            difference[i] = estimate[i] - truth[i];
+        return norm(difference) / std::max(1.0e-30, norm(truth));
+    };
+    return {rank, members, forecast_substeps, prior_relative_sigma,
+            relative_error(first_filtered_initial, reference.states.front()),
+            relative_error(smoothed_initial, reference.states.front()),
+            relative_error(smoothed_initial, batch_adjoint_state),
+            smoothed_objective,
+            relative_error(filtered_final, reference.states.back())};
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1544,6 +2068,9 @@ int main(int argc, char** argv)
         WindowAdequacyOptions adequacy_options;
         double weak_mode_regularization_strength = 1.0;
         int maximum_optimizer_iterations = default_maximum_optimizer_iterations;
+        std::filesystem::path recovered_state_output;
+        std::vector<std::size_t> filter_substeps{1};
+        bool filter_substeps_were_set = false;
         for (int arg = 1; arg < argc; ++arg) {
             const std::string option = argv[arg];
             if (option == "--cells" && arg + 1 < argc) {
@@ -1566,6 +2093,31 @@ int main(int argc, char** argv)
                 weak_mode_regularization_strength = std::stod(argv[++arg]);
             } else if (option == "--max-iterations" && arg + 1 < argc) {
                 maximum_optimizer_iterations = std::stoi(argv[++arg]);
+            } else if (option == "--filter-substeps" && arg + 1 < argc) {
+                if (!filter_substeps_were_set) {
+                    filter_substeps.clear();
+                    filter_substeps_were_set = true;
+                }
+                const std::string values = argv[++arg];
+                std::size_t begin = 0;
+                while (begin < values.size()) {
+                    const std::size_t end = values.find(',', begin);
+                    const std::string token = values.substr(
+                        begin, end == std::string::npos ? end : end - begin);
+                    std::size_t consumed = 0;
+                    const auto count = std::stoull(token, &consumed);
+                    if (consumed != token.size() || count == 0 || count > 1000)
+                        throw std::invalid_argument(
+                            "--filter-substeps expects comma-separated integers from 1 to 1000");
+                    filter_substeps.push_back(static_cast<std::size_t>(count));
+                    if (end == std::string::npos) break;
+                    begin = end + 1;
+                }
+                if (values.empty() || values.back() == ',')
+                    throw std::invalid_argument(
+                        "--filter-substeps expects comma-separated integers from 1 to 1000");
+            } else if (option == "--recovered-state-output" && arg + 1 < argc) {
+                recovered_state_output = argv[++arg];
             } else {
                 throw std::invalid_argument(
                     "usage: pipe_short_transient_state_recovery [--cells N] "
@@ -1573,9 +2125,14 @@ int main(int argc, char** argv)
                     "[--spectrum-csv PATH] [--window-adequacy-csv PATH] "
                     "[--window-step-s S] [--prior-relative-sigma F] "
                     "[--target-relative-std F] [--target-state-coverage F] "
-                    "[--weak-mode-regularization F] [--max-iterations N]");
+                    "[--weak-mode-regularization F] [--max-iterations N]  [--recovered-state-output PATH]"
+                    "[--filter-substeps N[,N...]]");
             }
         }
+        std::sort(filter_substeps.begin(), filter_substeps.end());
+        filter_substeps.erase(
+            std::unique(filter_substeps.begin(), filter_substeps.end()),
+            filter_substeps.end());
 
         if (!std::isfinite(horizon_s) || horizon_s < 600.0)
             throw std::invalid_argument(
@@ -1621,7 +2178,8 @@ int main(int argc, char** argv)
         std::cerr << "starting transient state optimization from the Newton state\n";
         const auto fit = recover_full_horizon(
             model, truth, data, samples, nominal_state, adequacy_options,
-            weak_mode_regularization_strength, maximum_optimizer_iterations);
+            weak_mode_regularization_strength, maximum_optimizer_iterations,
+            recovered_state_output);
 
         const bool passed = truth.accepted_steps > 0 &&
             fit.accepted_iterations > 0 && !fit.line_search_failed &&
@@ -1630,6 +2188,49 @@ int main(int argc, char** argv)
             std::isfinite(fit.final_gradient_norm) &&
             fit.final_objective < fit.initial_objective &&
             fit.adjoint_defect < 1.0e-6 && fit.gradient_fd_error < 1.0e-3;
+
+        const auto smoother = low_rank_kalman_smoother(
+            model, truth, samples, data, nominal_state, fit.recovered_initial_state,
+            adequacy_options.prior_relative_sigma);
+        std::cerr << std::setprecision(12)
+                  << "low-rank batch Kalman smoother (linearized at Newton state)\n"
+                  << "  prior covariance rank: " << smoother.prior_rank << "/"
+                  << model.state_size() << '\n'
+                  << "  prior relative standard deviation: "
+                  << smoother.prior_relative_sigma << '\n'
+                  << "  boundary-only data objective, prior: "
+                  << smoother.prior_data_objective << '\n'
+                  << "  boundary-only data objective, smoothed: "
+                  << smoother.posterior_data_objective << '\n'
+                  << "  smoothed initial-state relative error: "
+                  << smoother.initial_state_error << '\n'
+                  << "  relative distance from batch-adjoint estimate: "
+                  << smoother.distance_from_batch_adjoint << '\n';
+
+        for (const std::size_t substeps : filter_substeps) {
+            const auto sequential = sequential_ensemble_filter_smoother(
+                model, truth, samples, data, nominal_state,
+                fit.recovered_initial_state, adequacy_options.prior_relative_sigma,
+                substeps);
+            std::cerr << "sequential ensemble Kalman filter / initial-state smoother\n"
+                      << "  forecast substeps per observation interval: "
+                      << sequential.forecast_substeps << '\n'
+                      << "  prior covariance rank: " << sequential.prior_rank << "/"
+                      << model.state_size() << '\n'
+                      << "  ensemble size: " << sequential.ensemble_size << '\n'
+                      << "  prior relative standard deviation: "
+                      << sequential.prior_relative_sigma << '\n'
+                      << "  filtered initial-state error after first observation: "
+                      << sequential.initial_error_after_first_observation << '\n'
+                      << "  smoothed initial-state relative error: "
+                      << sequential.smoothed_initial_state_error << '\n'
+                      << "  smoothed boundary-data objective: "
+                      << sequential.smoothed_data_objective << '\n'
+                      << "  relative distance from batch-adjoint estimate: "
+                      << sequential.distance_from_batch_adjoint << '\n'
+                      << "  final filtered-state relative error: "
+                      << sequential.final_filtered_state_error << '\n';
+        }
 
         std::cout << std::setprecision(12)
                   << "cells,initial_state_dimension,prehistory_steps,truth_nodes,accepted_steps,"

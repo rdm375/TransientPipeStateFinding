@@ -59,6 +59,59 @@ objective reduction, gradient checks, and initial/interior state errors. It
 does not claim unique or complete recovery of the 200-coordinate
 initial state.
 
+## Low-rank linearized batch Kalman smoother
+
+The short transient executable now adds a fixed-interval smoother update at
+the Newton background. It uses ten smooth modes (up to five pressure-mass and
+five face-flow modes) to represent the prior covariance in scaled conserved
+coordinates. The mode amplitudes use the same relative prior standard
+deviation configured for the window-adequacy calculation. Only outlet
+pressure and inlet flow observations are assimilated.
+
+The discrete TLM maps each prior mode through the full nonlinear transient
+trajectory, and the observation residual and mode responses are whitened by
+the configured pressure and flow scales. The posterior mean is obtained from
+an identity-plus-information solve in the small mode space; no dense
+200-by-200 covariance or 1202-by-1202 observation covariance is formed. The
+example reports prior/posterior data objectives, initial-state error against
+synthetic truth, and distance from the batch-adjoint estimate.
+
+This is a one-update linearized batch smoother for the initial state. The
+executable also includes a sequential ensemble Kalman filter and an
+augmented-initial-state ensemble smoother, described below. The Fourier mode
+basis is a pilot prior structure, so its rank and shapes should be varied
+before drawing conclusions about a physical covariance.
+
+## Sequential ensemble Kalman filter and initial-state smoother
+
+The same transient example also propagates a deterministic ensemble and
+assimilates each observation sequentially with an ensemble transform Kalman
+filter (ETKF). It uses the same ten pressure/flow prior modes and boundary-only
+outlet-pressure and inlet-flow observations as the batch smoother. The
+rank-10 covariance is represented by 21 symmetric ensemble members; no
+dense covariance over the 200 state coordinates is formed.
+
+The initial state is carried as an augmented ensemble variable during every
+filter analysis. Each boundary observation therefore updates both the
+current state estimate and the ensemble of possible initial states, yielding
+a smoothed estimate of the initial condition after the final observation.
+This is an initial-state ensemble smoother, not a backward RTS pass that
+reconstructs a smoothed state at every time point. The log reports the initial
+error after only the first observation, the final smoothed initial-state
+error, its distance from the batch-adjoint result, the boundary-data
+objective, and the final filtered-state error.
+
+By default, the ensemble forecast advances once per observation interval,
+splitting at known flow-pulse edges. Pass `--filter-substeps 1,2,4` to run a
+forecast-grid refinement sweep for all three substep counts after one batch
+optimization. This keeps the prior, ensemble, observations, and batch fit
+fixed while varying only the filter forecast resolution. The synthetic truth
+is generated on an adaptive grid, so the forecast has a different integration
+grid from the truth and reference batch trajectory. The filter assumes
+independent Gaussian measurement errors with the configured pressure and flow
+scales and adds no process noise. Treat the result as a structural comparison,
+not yet a calibrated uncertainty estimate.
+
 ## Direct SVD, numerical rank, and unresolved-error dynamics
 
 The short transient fit now forms the whitened observation Jacobian directly.

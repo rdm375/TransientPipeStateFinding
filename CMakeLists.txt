@@ -66,6 +66,12 @@ target_link_libraries(pipe_short_transient_state_recovery PRIVATE pipe_state_mod
 target_compile_options(pipe_short_transient_state_recovery
     PRIVATE -Wall -Wextra -Wpedantic)
 
+add_executable(pipe_initial_error_decay
+    examples/pipe_initial_error_decay.cpp)
+target_link_libraries(pipe_initial_error_decay PRIVATE pipe_state_model)
+target_compile_options(pipe_initial_error_decay
+    PRIVATE -Wall -Wextra -Wpedantic)
+
 if(BUILD_TESTING)
     add_executable(pipe_steady_state_recovery_regression
         tests/steady_state_recovery_regression.cpp)
